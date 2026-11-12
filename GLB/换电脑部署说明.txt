@@ -1,0 +1,149 @@
+﻿GLB Studio + Ollama 绿色全家桶 —— 换电脑部署说明
+==================================================
+
+这个压缩包解压即用，不需要安装、不需要管理员权限、不需要注册表。
+本包已包含：主程序 + 本地模型 + 算法引擎 + 便携 Node 运行时 + 你的记忆库数据。
+体积约 16.3 GB，解压后建议放在 D 盘。
+
+
+【第一步：解压】
+
+把压缩包解压到一个固定目录，例如 D:\GLB
+注意：解压路径不要包含中文、空格或特殊字符。
+解压需要约 16.3 GB 磁盘空间，请确认目标盘剩余空间至少 20 GB。
+
+重要：不要嵌套成 D:\GLB\GLB\GLB 这种多层结构。
+解压后应该正好是这样一层：
+    D:\GLB\start-glb.cmd
+    D:\GLB\GLB\GLB Studio.exe
+    D:\GLB\Ollama\...
+    D:\GLB\Hermes\...
+    D:\GLB\node\node.exe
+
+
+【第二步：填写 API 密钥】（必须做一次）
+
+出于安全考虑，本包【没有】包含你的 API 密钥，需要自己填一次。
+
+打开文件：
+    D:\GLB\Hermes\config\secrets.local.json
+
+内容填成这样（把引号里的内容换成你自己的 key）：
+{
+  "DEEPSEEK_API_KEY": "sk-你的DeepSeek密钥",
+  "GEMINI_API_KEY": "sk-你的Gemini密钥"
+}
+
+注意：
+- 文件名必须是 secrets.local.json，不要改名。
+- 用记事本另存为时，编码选 UTF-8，不要选 ANSI。
+- 结尾不要多逗号。
+- 只有用云端 API 分析长直播时才需要这个；
+  短片段走本地 Ollama 模型，不填也能跑。
+
+
+【第三步：启动】
+
+双击  D:\GLB\start-glb.cmd
+
+它会依次拉起三个东西：
+    Ollama 模型服务（端口 11434）
+    Hermes 算法服务（端口 17841）
+    GLB Studio 界面
+
+大约 13 秒后全部就绪，会提示 READY。
+全程不留黑窗口：双击后启动脚本一闪而过，后台服务（Ollama/守护/Hermes）
+静默运行，约十几秒后 GLB Studio 界面自己弹出。就绪与否看界面右上角状态灯。
+启动失败会弹对话框，详情写 GLB\start-error.log。
+
+结束时双击  D:\GLB\stop-glb.cmd  一键全停。
+
+
+【本机硬件要求】
+
+本包在以下机型上验证通过：
+    联想 Y7000P 2024（RTX 4060 8GB / 32GB 内存 / Win11 64位）
+
+显存 8GB 时：短片段本地分析没问题；
+长直播（30分钟以上、约 16000 字以上）会自动转云端，不需要手动切换。
+
+显存更低或没有独显的机器也能跑，但只能走云端 API，速度取决于网络。
+
+
+【文件夹里有什么】
+
+    GLB\            主程序 GLB Studio（AI 直播切片/成片/云合集/动态发布台）
+    Ollama\         本地 Ollama 模型服务
+    Ollama\models\  本地模型：qwen3:8b-chat + qwen2.5vl:7b
+    Hermes\         算法引擎，负责转写/切片/爆点分析/学习/记忆
+    Hermes\data\    你的爆款记忆库（hermes.db）已一并带走
+    node\           便携 Node 运行时 v22，无需另装 Node
+    GLBUserData\    你的项目数据、爆款记忆库、界面配置
+    output\         成片输出目录（空目录，界面会自动往这里写）
+    hermes-guard.js 守护进程：探测 Hermes 存活，不存活立即拉起
+    start-glb.cmd   启动入口（双击这个）
+    stop-glb.cmd    一键全停
+
+已被清理掉的内容（换电脑不需要）：
+    Hermes\data\frames\        抽帧缓存 188MB，运行时自动重建
+    Hermes\data\*.bak-before-* 数据库备份 20MB
+    *.tmp-*                    主题测试临时文件 246 个
+    Hermes\.git\               仓库历史
+    密钥文件                   见第二步
+
+
+【两个服务的端口】
+
+    Ollama  http://localhost:11434      模型推理
+    Hermes  http://127.0.0.1:17841      算法服务
+
+界面右上角有三个状态灯：引擎 / 算力 / 本机
+    全灰 = 主程序没连上
+    红灯 = 对应服务没起
+双击 start-glb.cmd 会自动把缺的都补上。
+
+
+【素材和成片的目录】
+
+素材目录：C:\Users\<你的用户名>\Videos\GLB
+成片目录：D:\GLB\output（也可以在界面里改）
+
+安全边界：只接受这些目录里的素材，其他路径会被服务拒绝。
+换电脑后如果用户名变了，素材目录会跟着变，
+需要在界面里重新选一次目录。
+
+
+【排障】
+
+1. 双击 start-glb.cmd 一闪而过
+   → 右键 start-glb.cmd → 属性 → 勾选"解除锁定"（如果有这个选项）
+
+2. 界面打开了但一直报"连接失败"
+   → 说明 Hermes 或 Ollama 没起来，重新双击 start-glb.cmd
+
+3. 模型很慢或报显存不足
+   → 说明有残留的 llama-server 进程占着显存。
+     双击 stop-glb.cmd 全停，等 10 秒，再双击 start-glb.cmd。
+     start-glb.cmd 本身也会自动清理残留进程。
+
+4. 看日志
+   Hermes\data\guard.log        守护进程日志
+   Hermes\data\crash.log       崩溃日志
+
+5. 画面卡在"引擎"红灯
+   → 先确认 secrets.local.json 填对了，再重启。
+
+
+【关于开机自启】
+
+HermesAutostart.vbs 是开机自启用的，需要你手动配置一次：
+    Win+R → 输入 shell:startup → 回车
+    把 HermesAutostart.vbs 拖进去
+
+不配也不影响使用，每次手动双击 start-glb.cmd 即可。
+
+
+【许可】
+
+本项目 AGPL-3.0 许可。
+如果你通过网络向用户提供基于本程序的服务，必须公开你的修改版本源码。

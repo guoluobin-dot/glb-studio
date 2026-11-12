@@ -1,0 +1,30 @@
+# Heavy runtime payloads: portables, models, generated data.
+# These travel as the portable zip, not as git content.
+/GLB/Ollama/
+/GLB/node/
+/GLB/GLB/
+/GLB/GLBUserData/
+/GLB/output/
+/GLB/Hermes/node_modules/
+/GLB/Hermes/data/
+/GLB/Hermes/upload/
+/GLB/Hermes/logs/
+
+# Secrets never enter the repo (keys live in secrets.local.json)
+/GLB/Hermes/config/secrets.local.json
+/GLB/Hermes/config/*.local.json
+/GLB/Hermes/config/*.bak*
+/GLB/Hermes/.env
+/GLB/Hermes/.env.*
+
+# Packing output and stray temp files
+/GLB-Studio-portable-*.zip
+*.tmp-*
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store

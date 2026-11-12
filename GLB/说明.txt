@@ -1,0 +1,56 @@
+﻿GLB + Ollama 使用全家桶
+===========================================
+
+【你只需要做什么】
+  绿色压缩包解压即用，不需要安装、不需要管理员权限、不需要注册表。
+  整套约 16 GB（含本地模型），请放在剩余空间充足的盘上。
+
+【日常怎么用】
+  双击全家桶根目录的「启动GLB.cmd」（或本目录的 start-glb.cmd，效果一样）
+  → 依次拉起 Ollama + 守护 + Hermes + 界面，两个服务都就绪才提示完成
+  （全程不留黑窗口：启动脚本一闪而过，服务静默后台，界面十几秒后自己弹出；
+  就绪与否看界面状态灯；出错会弹框并写 GLB\start-error.log）
+  结束时双击根目录的「停止全家桶.cmd」一键全停
+  （守护 hermes-guard.js 只负责在 Hermes/Ollama 探不到时拉起来，
+    不会替你清理上一次的残留进程 —— 界面发红灯先「停止」再「启动」）
+
+【文件夹里有什么】
+  GLB\GLB Studio.exe    主程序（AI 直播切片/成片/云合集 + 本地状态监控台）
+  Ollama\               本地模型服务（qwen3:8b-chat + qwen2.5vl:7b）
+  Hermes\               算法引擎：转写/切片/爆点分析/学习/记忆，端口 17841
+  Hermes\data\          爆款记忆库 hermes.db + 守护日志 guard.log
+  node\                 便携 Node 运行时 v22（所有脚本都用它，不碰系统 Node）
+  GLBUserData\          sherpa 本地转写模型、渲染缓存、项目数据
+  output\               转写/切片/成片输出目录
+  hermes-guard.js       守护进程（看护 Hermes 与 Ollama）
+  start-glb.cmd / stop-glb.cmd / stop-glb-stack.ps1   真正的启动/停止逻辑
+  HermesAutostart.vbs   开机自启（可选）
+  换电脑部署说明.txt     把这套搬到别的机器时先看这个
+  说明.txt              本文件
+
+【为什么脚本用英文名】
+  本机控制台代码页是 GBK。中文文件名 + UTF-8 编码的 .cmd 会被 cmd 解析成乱码，
+  表现为「找不到文件」或「'xxx' 不是内部或外部命令」，脚本直接失效。
+  所以逻辑一律放英文名文件，中文名的「启动GLB.cmd」「停止全家桶.cmd」
+  只是转发壳，方便按中文习惯双击。
+
+【服务端口】
+  Ollama  http://localhost:11434  模型推理（qwen3:8b-chat / qwen2.5vl:7b）
+  Hermes  http://127.0.0.1:17841  算法服务（转写/爆点/成片/记忆）
+  守护单例锁 127.0.0.1:17899（第二个守护实例会自己退出，属正常）
+
+【素材与出片】
+  成片目录：GLB\output（transcripts / highlights / clips / draft / finished）
+  允许读取的素材范围见 Hermes\config\default.json 的 security.extraAllowedDirs
+  （目前放开整个 E 盘和全家桶目录，收紧过窄会拒掉合法素材）
+
+【云端 API 密钥】
+  只在分析长直播时用到，放在 Hermes\config\secrets.local.json（不进版本库）。
+  改完用 node scripts\setup-cloud.mjs test / test-asr 验证（详见根目录 README）。
+
+【排障】
+  界面右上角三个状态灯：引擎 / 算力 / 本机
+  全灰 = 主程序没连上；红灯 = 对应服务没起 → 双击「停止全家桶.cmd」再「启动GLB.cmd」
+  看日志：Hermes\data\guard.log（守护动作）、Hermes\data\sidecar.log
+  显存被吃光（CUDA OOM 但健康检查正常）= 残留 llama-server 进程，
+  start-glb.cmd 启动时会自动清理，也可手动跑「停止全家桶.cmd」

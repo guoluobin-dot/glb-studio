@@ -1,0 +1,28 @@
+{
+  "name": "glb-hermes",
+  "version": "1.0.0",
+  "description": "Hermes — GLB Studio 的本地算法层（转写、爆点分析、成片渲染、爆款记忆）",
+  "author": "郭洛斌",
+  "license": "AGPL-3.0",
+  "private": true,
+  "type": "module",
+  "main": "src/hermes.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node src/hermes.js",
+    "dev": "node --watch src/hermes.js",
+    "init-db": "node src/memory/store.js --init",
+    "status": "node src/hermes.js --status",
+    "test": "node scripts/run-tests.mjs",
+    "test:watch": "node scripts/run-tests.mjs --watch"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.0.0",
+    "chokidar": "^3.6.0",
+    "express": "^4.21.0",
+    "sherpa-onnx-node": "^1.13.8",
+    "sherpa-onnx-win-x64": "^1.13.8"
+  }
+}
