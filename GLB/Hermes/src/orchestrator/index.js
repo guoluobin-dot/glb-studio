@@ -2981,12 +2981,12 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
                   if (Number.isFinite(s.startMs)) startMs = Number(s.startMs);
                   else if (Number.isFinite(s.start_ms)) startMs = Number(s.start_ms);
                   else if (Number.isFinite(s.startSec)) startMs = Number(s.startSec) * 1000;
-                  else if (Number.isFinite(s.start)) startMs = Number(s.start) * 1000;
+                  else if (Number.isFinite(s.start)) startMs = Number(s.start) > 100000 ? Number(s.start) : Number(s.start) * 1000; // 缓存的 start 与 start_ms 同值（毫秒）；只有秒级量级才乘 1000
 
                   if (Number.isFinite(s.endMs)) endMs = Number(s.endMs);
                   else if (Number.isFinite(s.end_ms)) endMs = Number(s.end_ms);
                   else if (Number.isFinite(s.endSec)) endMs = Number(s.endSec) * 1000;
-                  else if (Number.isFinite(s.end)) endMs = Number(s.end) * 1000;
+                  else if (Number.isFinite(s.end)) endMs = Number(s.end) > 100000 ? Number(s.end) : Number(s.end) * 1000;
 
                   const text = String(s.text || '').trim();
                   if (startMs == null || endMs == null || !text) return null;
@@ -2994,17 +2994,15 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
                   return { start: Math.round(startMs), end: Math.round(endMs), text };
                 }).filter(Boolean);
               if (list.length) {
-                // 单位护栏：ASR 缓存里可能存着毫秒却被当成秒读进来。
-                // 不在这里拦住，3 小时的视频会算出 2330000 秒的候选，
-                // 界面上显示成 "2330000.0s"，而用户完全看不出是哪一步错的。
-                const norm = normalizeToMs(list, 'live asr');
-                rawSegs = norm.list;
-                if (norm.fixed) {
-                  console.warn(`[MemoryPick] ⚠ ${norm.unitNote}（原样透传会产出 2330000 秒这类荒谬候选）`);
-                  noTranscriptReason = `逐句稿的时间戳单位不对（最大值 ${norm.maxRaw}），已自动按秒处理，候选时间轴可能仍不准。`;
-                } else {
-                  console.log(`[MemoryPick] 桌面端未传逐句稿，使用 live 转写缓存: ${list.length} 句`);
-                }
+                /*
+                 * 2026-11-13：读取器已按字段名定单位（startMs/start_ms=毫秒，
+                 * startSec=秒×1000，裸 start/end=按量级判断），输出必然是毫秒。
+                 * 这里绝不能再套一层 normalizeToMs 整表猜测——它对短视频的毫秒值
+                 * （max 46000 < 100000）误判成"秒"再乘 1000：46 秒素材变 46000 秒，
+                 * 8 条挑选全落在素材外（2026-11-13 e2e 演练实锤）。
+                 */
+                rawSegs = list;
+                console.log(`[MemoryPick] 桌面端未传逐句稿，使用 live 转写缓存: ${list.length} 句（时间轴上限 ${Math.max(...list.map((x) => x.end))}ms）`);
               }
             }
           } catch { /* 兜底失败就走原逻辑 */ }
