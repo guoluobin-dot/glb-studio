@@ -721,6 +721,9 @@ export class Orchestrator {
 
     this.app = express();
 
+    // 不暴露框架版本；本机服务的错误体统一走 JSON，不需要 HTML 错误页
+    this.app.disable('x-powered-by');
+
     // 内嵌 JSON 全局上限 15mb（长直播逐句稿几 MB～十几 MB 也收得下）；
     // 超大的请走 transcriptPath 文件路径（_loadJson），不要内嵌全文。
     this.app.use(express.json({ limit: '15mb' }));    // 安全：本机服务，只允许同源/本地 Origin，拒绝任意互联网页面 drive-by 调用。
@@ -742,6 +745,21 @@ export class Orchestrator {
         return res.status(403).json({ error: 'forbidden origin' });
       }
       next();
+    });
+
+    /*
+     * 请求体解析失败统一回 JSON（2026-11-13 接口审计后补）。
+     * 以前坏 JSON / 超 15MB 会落到 Express 默认错误页：界面 toast 里是一坨
+     * HTML 加 SyntaxError 原文，用户读不懂，调用方也拿不到稳定的错误结构。
+     */
+    this.app.use((err, req, res, next) => {
+      if (res.headersSent) return next(err);
+      const st = Number.isFinite(err?.status) ? err.status : 400;
+      if (st < 400 || st >= 500) return next(err);
+      const msg = st === 413
+        ? '请求体过大（上限 15MB）。长直播逐句稿请改用 transcriptPath 传文件路径，不要内嵌全文。'
+        : '请求体不是合法 JSON：' + String(err?.message || '').replace(/\s+/g, ' ').slice(0, 140);
+      return res.status(st).json({ error: msg });
     });
     // 弱口令自愈：配置仍是出厂弱口令时生成强密钥落盘，内存中替换，避免全网同密钥
     this.webhookSecret = resolveWebhookSecret(this.config);
@@ -1530,6 +1548,11 @@ export class Orchestrator {
     this.app.post('/pipeline/prioritize', this.requireWriteAuth, (req, res) => {
       const { videoPath } = req.body || {};
       if (!videoPath) return res.status(400).json({ error: 'videoPath required' });
+      // 路径不存在就别进队列：调度器那份 _priorityPaths 是无淘汰的 Set,
+      // 收垃圾路径只会一直躺着,还让调用方误以为已经排上了。
+      if (!existsSync(String(videoPath))) {
+        return res.status(404).json({ error: 'videoPath 不存在：' + String(videoPath).slice(0, 200) });
+      }
       this.scheduler?.prioritize(videoPath);
       res.json({ ok: true, prioritized: videoPath });
     });
@@ -2405,7 +2428,17 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
     // 不用改桌面端——在看板上选一次文件夹，之后剪片就按这个 IP/老师的爆款逻辑走。
     this.app.post('/api/active-collection', this.requireWriteAuth, (req, res) => {
       try {
-        const name = String((req.body || {}).name || '').trim().slice(0, 40);
+        const body = req.body || {};
+        /*
+         * name 必须显式给（2026-11-13 接口审计补严）。
+         * 看板"解散/清空文件夹"传空串是明确意图，放行；
+         * 但漏传字段被当成空串，就会把当前 IP 的爆款记忆静默清掉——
+         * 2026-09-24 已经在读不到当前值再盲写清空这件事上栽过一次，这次补齐另一半。
+         */
+        if (!Object.prototype.hasOwnProperty.call(body, 'name')) {
+          return res.status(400).json({ error: '缺少 name 字段（清空当前记忆库请显式传空串）' });
+        }
+        const name = String(body.name || '').trim().slice(0, 40);
         this.setActiveCollection(name);
         this._briefCache = null;
         res.json({ ok: true, active: name || null });
@@ -2655,7 +2688,12 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
       res.json({ ok: true, keepExtra: this.getKeepExtra() });
     });
     this.app.post('/api/keep-extra', this.requireWriteAuth, (req, res) => {
-      const v = this.setKeepExtra((req.body || {}).keepExtra);
+      const body = req.body || {};
+      // 漏传字段不等于传了 false：不让一次手滑把开关静默关掉
+      if (!Object.prototype.hasOwnProperty.call(body, 'keepExtra')) {
+        return res.status(400).json({ error: '缺少 keepExtra 字段（true/false）' });
+      }
+      const v = this.setKeepExtra(body.keepExtra);
       res.json({ ok: true, keepExtra: v });
     });
     // 自主清理：清掉"文件已不在磁盘"的空壳记录（看板点一次，调度器每天也会自动清一次）
@@ -4338,14 +4376,21 @@ favorites: perf.favorites ?? null
   }
 
   setKeepExtra(v) {
+    /*
+     * 布尔严格化（2026-11-13）：老写法 v !== false 把字符串 "false"、"0" 当 true,
+     * 客户端一旦把复选框序列化成字符串，语义就直接反转。
+     * 现在只认明确真值，写进去的和 GET 读回来保证是同一个值。
+     */
+    const on = v === true || v === 1
+      || (typeof v === 'string' && /^(true|1|on|yes)$/i.test(v.trim()));
     try {
       const dir = join(__dirname, '..', '..', 'data');
       if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-      writeFileSync(join(dir, 'keep-extra.json'), JSON.stringify({ keepExtra: v !== false }, null, 2));
+      writeFileSync(join(dir, 'keep-extra.json'), JSON.stringify({ keepExtra: on }, null, 2));
     } catch (err) {
       console.warn('[Orchestrator] 保存连麦/音乐设置失败:', err.message);
     }
-    return v !== false;
+    return on;
   }
 
   // 按记忆爆款逻辑给记忆挑句候选起新标题：参考当前文件夹已学爆款的标题风格，LLM 批量起名；失败回退首句
@@ -4607,7 +4652,7 @@ const pred = this.store.upsertHitPrediction(hit.id, {
     const host = this.config.server.host;
     this.server = this.app.listen(port, host, () => {
       console.log(`[Orchestrator] Hermes server running at http://${host}:${port}`);
-      console.log(`[Orchestrator] Webhook endpoint: http://${host}:${port}/webhook`);
+      console.log(`[Orchestrator] Dashboard: http://${host}:${port}/dashboard`);
       console.log(`[Orchestrator] Health check: http://${host}:${port}/health`);
       console.log(`[Orchestrator] Memory stats: http://${host}:${port}/stats`);
       console.log('[Orchestrator] Ready. Process videos in GLB - Hermes will learn automatically.');

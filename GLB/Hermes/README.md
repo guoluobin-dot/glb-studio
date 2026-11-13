@@ -1,6 +1,6 @@
 # Hermes AI — GLB 智能记忆与带货话术引擎
 
-> 为 GLB 直播切片工具打造的 AI 伴随服务：学习你的节奏、爆点、留存模式，形成永久记忆，自动生成并嵌入带货话术，让你每次混剪都越来越贴合自己的爆款逻辑。完全本地化，Ollama 驱动，零云端依赖。
+> 为 GLB 直播切片工具打造的本地算法层：转写、爆点/主题分析、粗剪成片、爆款记忆与话术。默认全程在本机跑，由全家桶内置的 Ollama（qwen3:8b-chat）驱动；素材达到「长直播」形态时自动改走云端长上下文引擎，不用手动切。
 
 ---
 
@@ -25,280 +25,209 @@ Hermes 是一个独立运行的本地服务，与 GLB 全家桶配合使用，�
 | 能力 | 说明 |
 |------|------|
 | **永久记忆** | 每处理一个视频，自动学习其节奏、爆点位置、留存信号、话术模式，存入 SQLite，形成你的专属"内容 DNA" |
-| **爆点进化** | 积累足够样本后，Hermes 反向调整 GLB 的爆点检测参数（最佳切片时长、间隔、节奏曲线），让检测越来越准 |
+| **爆点进化** | 积累的爆款结构（`hit_structure`）与主题（`hit_themes`）反向作用在下一次挑段：出片台「用爆款记忆重挑片段」按记忆给逐句稿打分，命中记忆的理由逐条可查（`POST /highlight/rerank`） |
 | **带货话术** | 从你的历史视频中提取话术模式（钩子/紧迫感/CTA/社会认同），在新视频中自动生成匹配的话术并嵌入字幕 |
 | **记忆调用** | 粗剪/标题/封面生成时自动检索记忆库：标题往验证过的爆款主题上靠，话术复用你的高频句式，教学类内容默认织入软CTA（`soft_cta`：追更/关注/直播预告，藏在内容流里不显广告味） |
 
 **设计原则：**
-- 不改动 GLB 本体（app.asar 及内部代码零修改）
-- 完全本地运行，使用全家桶内置的 Ollama + Qwen3 8B
-- 数据全部存在本地 `data/hermes.db`
-- 从零开始积累，处理越多视频越聪明
+- 桌面端与 Hermes 之间只靠 HTTP 契约连接（见第七节「桌面端契约」）。注意：GLB Studio 的分包**已经**为这套契约改过，`GLB/GLB/resources` 下留着 `app.asar.bak-*` 回滚备份，早期"app.asar 零修改"的说法不再成立。
+- 默认全本地：全家桶内置 Ollama + qwen3:8b-chat（视觉用 qwen2.5vl:7b）；长直播走云端长上下文引擎，云端不可用时回落本地，慢但照样出结果。
+- 数据全在本机：记忆库 `data/hermes.db`，逐字稿缓存 `data/transcript-cache/`。
+- 从零开始积累，处理越多视频越聪明。
 
 ---
 
 ## 二、系统架构
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    你的电脑 (Win10/11)                     │
-│                                                          │
-│  ┌─────────────┐        Webhook          ┌────────────┐ │
-│  │             │ ──────────────────────► │            │ │
-│  │   GLB   │  事件: 转写完成/        │   Hermes   │ │
-│  │  (v0.14.1)  │  爆点检测/导出完成       │   服务     │ │
-│  │             │ ◄────────────────────── │  (:17841)  │ │
-│  │             │  爆点配置覆盖/话术       │            │ │
-│  └──────┬──────┘                        └─────┬──────┘ │
-│         │                                     │        │
-│         │ 文件监听 (chokidar)                 │        │
-│         └─────────── 输出目录 ◄───────────────┘        │
-│                                                         │
-│  ┌─────────────────────────────────────────────────────┐│
-│  │                  Hermes 内部模块                     ││
-│  │                                                     ││
-│  │  ┌───────────┐  ┌───────────┐  ┌────────────────┐  ││
-│  │  │  爆点学习  │  │  话术引擎  │  │  记忆存储层     │  ││
-│  │  │  Learner   │  │  Copy En. │  │  SQLite+Vector │  ││
-│  │  └─────┬─────┘  └─────┬─────┘  └───────┬────────┘  ││
-│  │        │               │                │           ││
-│  │        └───────────────┴────────────────┘           ││
-│  │                        │                             ││
-│  │                   Ollama API                         ││
-│  │              (localhost:11434)                       ││
-│  │               Qwen3 8B Chat                          ││
-│  └─────────────────────────────────────────────────────┘│
-│                                                         │
-└─────────────────────────────────────────────────────────┘
+GLB Studio 桌面端 (Electron)                Hermes 算法服务  http://127.0.0.1:17841
+┌──────────────────────┐   HTTP 契约    ┌──────────────────────────────────────┐
+│ 出片台 / 审阅面板      │ ─────────────► │ orchestrator（Express，全部接口）      │
+│ 顶栏状态灯探 /health   │ ◄───────────── │  /highlight/rerank  /pipeline/generate│
+└──────────┬───────────┘                │  /pipeline/* /hits/* /memory/* /api/* │
+           │ 拖进 upload/hits|live       └───────┬──────────────────┬───────────┘
+           ▼                                    │                  │
+   upload/ 目录投递（批量、无人值守）              ▼                  ▼
+                                        scheduler（每 30s 扫一遍）   memory/store.js
+                                        analyzer → clipper →       SQLite hermes.db
+                                        generator（字幕/标题/封面）  + transcript-cache/
+                                                │
+                                                ▼
+              LLM 四通道（llm/router.js）：ollama / gemini / zen / deepseek
+              短片段=本地 Ollama(11434, qwen3:8b-chat)；长直播=云端长上下文，自动分派
+                                                ▲
+              hermes-guard.js（全家桶根目录）每 60s 探 Hermes 与 Ollama，探不到就拉起
 ```
+
+服务本身零窗口运行（由 `GLB/run-hidden.js` 以 CREATE_NO_WINDOW 拉起），输出不进控制台，只有日志文件。
 
 ### 文件结构
 
 ```
 Hermes/
 ├── src/
-│   ├── hermes.js              # 主入口（启动服务 / 状态查询）
-│   ├── llm/
-│   │   └── ollama.js          # Ollama API 客户端（chat + embedding）
-│   ├── memory/
-│   │   └── store.js           # SQLite 记忆存储（6张表 + 向量检索）
-│   ├── highlight/
-│   │   └── learner.js         # 爆点学习模块（节奏/情绪/留存信号提取）
-│   ├── copywriting/
-│   │   └── engine.js          # 带货话术引擎（提取/生成/字幕转换）
-│   └── orchestrator/
-│       └── index.js           # GLB 联动编排器（Webhook + 文件监听）
+│   ├── hermes.js                 # 主入口（启动服务；--status 打印当前状态）
+│   ├── orchestrator/index.js     # Express 服务 + 全部 HTTP 接口 + 学习循环
+│   ├── scheduler/                # 每 30s 扫 upload/ 的任务调度（index.js）+ GPU 忙闲分级（gpu.js）
+│   ├── analyzer/                 # asr-helper（逐字稿缓存）/ sherpa-asr / cloud-asr /
+│   │                             #   hit-analyzer（爆款拆解）/ live-analyzer（整场分段）/
+│   │                             #   sentence-cutter（逐句成片）/ term-corrector / punctuation / hotwords
+│   ├── clipper/index.js          # 粗剪：选段 + ffmpeg 裁剪
+│   ├── generator/index.js        # 字幕 / 标题 / 封面 / 话术合成
+│   ├── memory/store.js           # SQLite 记忆存储
+│   ├── bridge/glb-memory.js      # 记忆桥：与桌面端 review-memory.json 双向同步
+│   ├── llm/                      # router（统一入口）/ ollama / gemini / zen / deepseek /
+│   │                             #   engine-selector（按素材形态分派）/ cloud-chain（云端降级链）/ proxy
+│   ├── query/index.js            # 「待确认」问题与超时默认选择
+│   ├── mcp/server.mjs            # MCP 入口
+│   └── utils/                    # bundle-paths（挪盘自愈）/ engine-settings / media-allowlist / hardware-tier …
 ├── config/
-│   └── default.json           # 全部配置项
+│   ├── default.json              # 全部配置项（只留 {env:NAME} 占位符，不放明文密钥）
+│   └── secrets.local.json        # 本机密钥，不进版本库
 ├── data/
-│   ├── hermes.db              # SQLite 记忆数据库（自动创建）
-│   ├── hermes.log             # 运行日志
-│   └── copywriting-presets.json  # 话术预设模板
-├── package.json
-└── README.md
+│   ├── hermes.db                 # SQLite 记忆库
+│   ├── transcript-cache/         # 逐字稿缓存：持久，随打包一起走
+│   ├── frames/                   # 抽帧缓存，可重建，打包时排除
+│   ├── .hermes-secret            # 首次启动生成的本机强密钥
+│   ├── copywriting-presets.json  # 话术预设模板
+│   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
+├── upload/  hits/  live/  temp/  query/
+├── scripts/run-tests.mjs         # 全量单测（343 个，不依赖任何在跑的服务）
+└── docs/ARCHITECTURE.md
 ```
-（启动统一走全家桶根目录的 `启动GLB.cmd`，内含启动/停止菜单）
 
----
+> 启动与停止统一走全家桶根目录的 `启动GLB.cmd` / `停止全家桶.cmd`，Hermes 目录里没有独立启动脚本，也没有交互式菜单。
 
 ## 三、快速开始
 
 ### 前置条件
 
-| 依赖 | 版本要求 | 检查命令 |
+全部由全家桶自带，正常一台新机器什么都不用装：
+
+| 依赖 | 实际形态 | 怎么确认 |
 |------|---------|---------|
-| Node.js | >= 18.0.0 | `node --version` |
-| Ollama | 已运行 | 浏览器打开 `http://localhost:11434` 看到 `Olympus` 或 `OK` |
-| Qwen3 模型 | 已下载 | `ollama list` 包含 `qwen3:8b-chat` |
-| GLB | 已安装 | 全家桶目录下有 `GLB.exe` |
+| Node.js | 便携版 v22，`GLB\node\node.exe`（不依赖系统 Node） | `..\node\node.exe -v` |
+| Ollama | `GLB\Ollama\ollama.exe` 0.32.9，端口 11434 | 浏览器打开 `http://127.0.0.1:11434/api/tags` 出 JSON 即正常 |
+| 本地模型 | `qwen3:8b-chat` + `qwen2.5vl:7b`，放在 `GLB\Ollama\models` | `ollama list` |
+| GLB Studio | `GLB\GLB\GLB Studio.exe` | 文件在不在 |
+| Hermes 依赖 | `node_modules/` 随包 | 缺了才需要装（见下） |
 
-> 以上依赖在 GLB 全家桶安装后均已就绪，无需额外安装。
+### 启动
 
-### 安装步骤
+只有一个动作：双击全家桶根目录的 **`启动GLB.cmd`**。
 
-1. **把 Hermes 目录放到 GLB 全家桶同级或任意位置**
+它会静默拉起 Ollama → 守护 → Hermes → GLB Studio，**全程零窗口**（ `run-hidden.js` = Win32 CREATE_NO_WINDOW），
+不会再开那个叫 "Hermes AI" 的黑窗口，也没有"不要关这个窗口"的讲究。
+stdout 因此是丢弃的，想看实时输出就前台跑一次调试：
 
-   推荐结构：
-   ```
-   D:\
-   ├── GLB\
-   │   ├── GLB\
-   │   ├── Ollama\
-   │   └── ...
-    └── Hermes\
-        ├── src\
-        ├── config\
-        └── （无启动脚本，统一用全家桶根目录启动GLB.cmd）
-    ```
+```
+cd GLB\Hermes
+..\node\node.exe src\hermes.js
+```
 
-2. **安装依赖**（首次运行，任选其一）
+验证服务在不在：浏览器打开 `http://127.0.0.1:17841/health`，返回 `{"ok":true,"service":"hermes","uptime":<秒>}` 即正常；
+或者直接看 GLB Studio 右上角状态灯。
 
-   方法一：全家桶根目录双击 `启动GLB.cmd` 选 [1]，脚本会自动处理依赖并启动服务。
+### 依赖安装（只有 node_modules 丢了才需要）
 
-   方法二：手动执行：
-   ```bash
-   cd Hermes
-   npm install
-   node src/memory/store.js --init
-   ```
+```
+cd GLB\Hermes
+npm install
+..\node\node.exe src\memory\store.js --init
+```
 
-3. **启动 Ollama**（如果未设为开机自启）
+`better-sqlite3`、`sherpa-onnx-node` 是原生模块，必须用**同一个大版本**的 Node（v22）安装，
+拿系统里别的 Node 装完再交给随包 v22 跑，加载时会直接报错。
 
-   全家桶根目录双击 `启动GLB.cmd` 选 [1] 即可（自动处理 Ollama + Hermes）。
+### 爆款粗剪看板（可选，日常用 GLB Studio 就够）
 
-4. **启动 Hermes**
+浏览器打开 **`http://127.0.0.1:17841`**（自动跳 `/dashboard`），五个页签：
 
-   同上，一键启动菜单选 [1]（会新开 "Hermes AI" 黑窗口，不要关）。
+1. **🔥 历史爆款**：把数据最好的 3~10 条短视频拖进来，空闲时自动拆解结构/主题/话术
+2. **📡 整场直播**：几小时的直播丢进来，转写自动选路（复用已有逐句稿 → 云端 ASR → 本地 sherpa 兜底），再按爆款逻辑分段粗剪
+3. **✂️ 粗剪项目**：分段与选段进度
+4. **❓ 待确认**：拿不准时 Hermes 会 @你，点一下选项即继续（30 分钟不回自动按默认走）
+5. **✅ 成片**：拿烧好字幕 + 顶部标题的 `*_final.mp4`、`*.srt`、`*_cover.jpg`
 
-   成功启动会显示：
-   ```
-   [Orchestrator] Ollama connected (v0.32.9)
-   [Orchestrator] Available models: qwen3:8b, qwen3:8b-chat
-   [Orchestrator] Hermes server running at http://127.0.0.1:17841
-   [Orchestrator] Ready. Process videos in GLB - Hermes will learn automatically.
-   ```
-
-5. **验证服务**
-
-   浏览器打开 `http://127.0.0.1:17841/health`，看到 `{"ok":true}` 即正常。
-
-### 爆款粗剪看板（推荐入口）
-
-浏览器打开 **`http://127.0.0.1:17841`**（自动跳到 `/dashboard`），或双击全家桶根目录的 **`启动GLB.cmd`**（会自动起服务并打开看板）：
-
-1. **🔥 历史爆款**页：把以前数据最好的 3~10 条短视频拖进来，空闲时自动拆解结构/主题/话术
-2. **📡 整场直播**页：把几小时的直播拖进来，转写双通道自动兜底（GLB 转写复用 → Sherpa 本地模型），再按爆款逻辑分段粗剪
-3. **❓ 待确认**页：拿不准时 Hermes 会 @你，点一下选项即继续（30 分钟不回自动按默认走）
-4. **✅ 成片**页：拿烧好字幕+顶部标题的 `*_final.mp4`、`*.srt`、`*_cover.jpg`，直接发
-
-> 无需改动 GLB 本体。调度器每 30 秒扫一遍 `upload/`，有活就干，没活就歇。
-
----
+看板只是这台机器上的一个观察/补漏入口，`启动GLB.cmd` 不会自动打开它。
+无需改动桌面端：调度器每 30 秒扫一遍 `upload/`，有活就干，没活就歇。
 
 ## 四、配置说明
 
-所有配置在 `config/default.json` 中：
+配置全在 `config/default.json`，机密值一律写成 `{env:NAME}` 占位符，真实值放 `config/secrets.local.json`（不进版本库）。
+各节做什么：
 
-```json
-{
-  "server": {
-    "port": 17841,          // Hermes 服务端口
-    "host": "127.0.0.1"     // 仅本机访问
-  },
-  "ollama": {
-    "baseUrl": "http://localhost:11434/v1",
-    "chatModel": "qwen3:8b-chat",    // 对话模型（必须带 -chat）
-    "embeddingModel": "qwen3:8b",     // 向量嵌入模型
-    "temperature": 0.7,               // 生成温度
-    "maxTokens": 4096
-  },
-  "glb": {
-    "webhookSecret": "hermes-local-secret",  // Webhook 密钥
-    "outputWatchDir": "<GLB_OUTPUT>",        // GLB 输出目录
-    "transcriptDir": "<GLB_OUTPUT>/transcripts",
-    "highlightDir": "<GLB_OUTPUT>/highlights",
-    "clipDir": "<GLB_OUTPUT>/clips"
-  },
-  "highlight": {
-    "minConfidence": 0.5,     // 爆点最低置信度
-    "learningRate": 0.15,     // 学习率（0-1，越大适应越快）
-    "minSamplesForPattern": 3 // 形成模式最少样本数
-  },
-  "copywriting": {
-    "presetPath": "data/copywriting-presets.json",
-    "maxHooksPerVideo": 5,    // 每个视频最多生成钩子数
-    "maxCTAsPerVideo": 3      // 每个视频最多生成CTA数
-  }
-}
-```
+| 配置节 | 作用 | 要注意的默认值 |
+|--------|------|---------------|
+| `server` | 监听地址/端口 | `127.0.0.1:17841`，只绑回环；改成 `0.0.0.0` 前先看鉴权那一节 |
+| `ollama` | 本地模型 | `baseUrl=http://127.0.0.1:11434/v1`、`chatModel=qwen3:8b-chat`、`visionModel=qwen2.5vl:7b`、`embeddingModel=""` |
+| `llm.provider` | 主通道 | 默认 `ollama`；可填 `gemini` / `zen` / `deepseek` |
+| `gemini` | 长直播用的长上下文引擎 | 走 OpenAI 兼容中转（`protocol=openai-compatible`），地址/模型名都在这里改 |
+| `deepseek` / `zen` | 备用云端通道 | `zen.allowCloud=false`，默认不参与 |
+| `analyzer.cloudAsr` | 长直播转写主力 | `priority=before-local`：先云端，失败回落本地 sherpa；`chunkSeconds=300` |
+| `glb` | 桌面端输出目录 + `webhookSecret` | 路径不存在时会自动回退到全家桶内相对目录（`utils/bundle-paths.js`） |
+| `upload` | 投递目录与配额 | `retentionDays=7` 只清 `upload/temp`；`maxFileBytes=8GB` |
+| `output` | 成片/草稿目录 | `finishedDir` / `draftDir`，逐句成片另在 `output/sentence` |
+| `clipper` | 粗剪与成片时长 | 档位 `durationPreset`：point 50s / compare 240s / song 480s / lesson 780s；`autoConfirmTimeoutMs=1800000`（待确认 30 分钟自动继续）；`visionReview` 用视觉模型复核 |
+| `highlight` / `memory` | 爆点学习与记忆 | `minSamplesForPattern=3`、`similarityThreshold=0.75` |
+| `performance` | 并发与上下文预算 | `maxConcurrentLlm=1`；`prescreen` 预筛（少于 260 字或密度不够直接跳过大模型） |
+| `scheduler` | 空闲调度 | `scanIntervalMs=30000`，长任务期间 `transcribeOnBusy=true` |
+| `security.extraAllowedDirs` | 素材路径白名单 | 当前放开整个 E 盘和全家桶目录；收紧过窄会拒掉合法素材 |
 
-### 关键配置项说明
+几个容易踩的点：
 
-- **outputWatchDir 等 4 个目录**：必须指向 GLB 实际输出路径。在 GLB 设置页里确认导出位置，然后把路径填到这里。
-- **webhookSecret**：与 GLB Webhook 配置中的密钥保持一致。
-- **learningRate**：0.15 表示新样本占 15% 权重，值越大适应越快但越不稳定，推荐 0.1-0.2。
-
----
+- **向量检索默认是关的**。`ollama.embeddingModel` 为空，或者填的是 qwen 这类生成式模型（调 `/api/embed` 必 501），代码直接判定不支持并降级：话术检索改用按类型/关键词匹配，功能不断，只是没有向量相似度。要用向量检索得另下专用 embedding 模型再把名字填进去。
+- **`webhookSecret` 出厂弱口令会被自动换掉**。首次启动时如果发现还是默认弱口令，服务会生成一把随机强密钥落盘到 `data/.hermes-secret` 并在内存里替换。本机回环调用不需要带它（同源/回环放行），跨机或非回环才要带 `x-hermes-secret`。
+- **改 key 用脚本，不要手改两处**：`scripts/setup-cloud.mjs`（用法见根目录 README），它会同时写 `secrets.local.json` 和桌面端「引擎」面板的设置文件，避免两边不一致。
+- **改完约 20 秒内自动热重载**：服务每 20 秒查一次 `config/default.json` 与桌面端 `engine-settings.json` 的 mtime，两个来源都看，不需要重启。
+- 手改 JSON 千万别存成带 BOM 的 UTF-8（读配置里有 `stripBom` 兜底，但干净的文件少一层意外）。
 
 ## 五、与 GLB 联动
 
-### 方式一：Webhook 联动（推荐）
+### 方式一：桌面端 HTTP 调用（主路径）
 
-GLB 内置 Webhook 自动化接口。配置方法：
+GLB Studio 直接打 Hermes 的接口：顶栏状态灯探 `/health`，出片台的「用爆款记忆重挑片段」打 `/highlight/rerank`，出片打 `/pipeline/generate`。
+请求体和返回值的字段含义、时间单位、兜底顺序，全部写在第七节 **「桌面端契约」**，那一份是逐条对着代码核对过的，排障先读它。
 
-1. 启动 Hermes 服务
-2. 在 GLB 中打开设置 → Webhook 自动化
-3. 填入 Webhook URL：`http://127.0.0.1:17841/webhook`
-4. 填入密钥：`hermes-local-secret`（与 config/default.json 一致）
-5. 勾选要发送的事件：
-   - 转写完成
-   - 爆点检测完成
-   - 切片导出完成
-   - Pipeline 完整结束
+桌面端还会在缺少 Hermes 时自愈：直接双击 `GLB Studio.exe`，主进程会按 `GLB_BUNDLE_ROOT` 或 `exe 上级目录` 找 `hermes-guard.js` 这个标志文件，找到就把整套服务拉起来。
 
-配置完成后，GLB 每处理完一个阶段就会通知 Hermes，Hermes 自动学习。
+### 方式二：往 upload/ 目录投素材（批量、无人值守）
 
-### 方式二：文件监听（自动）
+| 目录 | 放什么 | 之后发生什么 |
+|------|--------|-------------|
+| `upload/hits/` | 历史爆款视频（3~10 条最好用的） | 空闲时拆解结构/主题/话术，写进 `hit_videos` / `hit_structure` / `hit_themes` |
+| `upload/live/` | 整场直播 | 转写 → 主题分段 → 匹配爆款主题 → 粗剪 → 待确认 → 成片 |
+| `upload/temp/` | 不用手动放 | 分片中间产物，7 天保留期自动清；逐字稿**不在**这里，在 `data/transcript-cache/` |
+| `upload/query/` | 不用手动放 | 待确认问题的文件标记，看板「待确认」页读同一份数据 |
 
-Hermes 会监听 `config/default.json` 中配置的 4 个输出目录：
+调度器每 30 秒扫 `hits/` 与 `live/`，新落地的视频自动进队列，不需要任何桌面端配置。
 
-| 目录 | 监听内容 | 触发动作 |
-|------|---------|---------|
-| outputWatchDir | 任何新文件 | 判断文件类型 |
-| transcriptDir | `*transcript*.json` | 解析转写结果，学习话术 |
-| highlightDir | `*highlight*.json` | 解析爆点结果，学习模式 |
-| clipDir | `*.mp4/.mov/.mkv` | 生成带货话术并写入覆盖文件 |
+### 方式三：手动调用接口
 
-**无需任何 GLB 配置**，只要 GLB 的输出文件落到这些目录，Hermes 就会自动处理。
-
-### 方式三：手动 API 调用
-
-直接调用 Hermes API 提交视频：
+看板能做的事都能用 HTTP 做，例如把一条直播丢进分析队列：
 
 ```bash
-curl -X POST http://127.0.0.1:17841/process \
+curl -X POST http://127.0.0.1:17841/pipeline/analyze-live \
   -H "Content-Type: application/json" \
-  -d '{"videoPath":"D:/videos/my-stream.mp4","genre":"gaming","productInfo":"游戏耳机"}'
+  -d '{"videoPath":"E:/videos/my-stream.mp4"}'
 ```
+
+写接口本机回环免密钥；非回环要带 `x-hermes-secret: <data/.hermes-secret 里那把>`。
+完整端点见第七节。
 
 ### 记忆桥（Hermes ⇄ GLB 桌面端/CLI，全链路打通）
 
 GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时把记忆编成这份原生文件写进去（历史爆款主题 + 你在看板上的确认/打回），桌面端、CLI、录播监听三边下次找爆点自动吃到；你在桌面端新的采用/否决也会读回来变成 Hermes 经验。手动触发：`POST /pipeline/bridge-sync`。`performance-memory.json`（真实播放量）绝不伪造写入。
 
-### GLB 爆点配置覆盖
+### 这里没有的东西
 
-Hermes 学习 3 个以上视频后，会形成用户专属爆点模型。GLB 可以读取这个覆盖配置：
-
-```bash
-curl http://127.0.0.1:17841/highlight-config?genre=gaming
-```
-
-返回示例：
-```json
-{
-  "override": {
-    "optimalClipDuration": 18.5,
-    "optimalHighlightInterval": 45.0,
-    "energyCurveShape": "wave",
-    "pacingStyle": "fast",
-    "hookPatterns": ["3秒告诉你为什么...", "停下来！这个..."],
-    "retentionOptimalPoints": [0.05, 0.3, 0.65],
-    "recommendedBpm": 128,
-    "samplesLearned": 5
-  },
-  "learned": true
-}
-```
-
-在 GLB 设置中把这个 URL 填入"外部爆点配置"即可（如果 GLB 支持该功能）。
-
----
+早期设计里的 **Webhook 联动**、**chokidar 文件监听**、`POST /process`、`POST /generate-copy`、`POST /import-copy`、`GET /highlight-config` 在当前代码里**都不存在**：服务没有注册这些端点，`chokidar` 只是残留在 `package.json` 里的依赖、没有任何 import。别按旧说明去 GLB 里配 Webhook URL，也别指望调这些地址。
 
 ## 六、话术库格式
 
 ### 预设话术模板
 
-文件位置：`data/copywriting-presets.json`
+文件位置：`data/copywriting-presets.json`（跟着包走，可直接编辑）
 
 ```json
 [
@@ -307,12 +236,6 @@ curl http://127.0.0.1:17841/highlight-config?genre=gaming
     "text_content": "停下来！这个改变了一切",
     "effectiveness": 0.8,
     "context_tags": ["开头", "吸引注意力"]
-  },
-  {
-    "pattern_type": "urgency",
-    "text_content": "限时只有今天，手慢无",
-    "effectiveness": 0.85,
-    "context_tags": ["紧迫感", "稀缺性"]
   },
   {
     "pattern_type": "cta",
@@ -324,6 +247,8 @@ curl http://127.0.0.1:17841/highlight-config?genre=gaming
 ```
 
 ### 话术类型（pattern_type）
+
+拆解爆款时提示词允许模型输出这九类（`src/analyzer/hit-analyzer.js`）：
 
 | 类型 | 说明 | 使用场景 |
 |------|------|---------|
@@ -337,118 +262,107 @@ curl http://127.0.0.1:17841/highlight-config?genre=gaming
 | `value_prop` | 价值主张 | 核心卖点阐述 |
 | `trust` | 信任建立 | 权威/保障/承诺 |
 
+库里存的是这九类，但**实际参与检索/生成的是 `hook`、`soft_cta`、`value_prop`**（`orchestrator` 里的 SQL 就按这三类取），其余类型目前只作为画像统计存在。
+
 ### 导入自定义话术库
 
-方法一：编辑 `data/copywriting-presets.json` 后重启 Hermes
+只有一条路：编辑 `data/copywriting-presets.json` 后重启服务。
+（旧文档里的 `POST /import-copy` 和 `node src/copywriting/engine.js --import` 都不存在 —— 当前代码里没有 `src/copywriting/` 这个模块。）
 
-方法二：通过 API 导入
+### 自动学习话术（主路径）
 
-```bash
-curl -X POST http://127.0.0.1:17841/import-copy \
-  -H "Content-Type: application/json" \
-  -d '{"presets": [
-    {"pattern_type":"hook","text_content":"你的话术","effectiveness":0.9,"context_tags":["标签"]}
-  ]}'
-```
+不用手填模板也行 —— 把历史爆款视频丢进 `upload/hits/`，Hermes 会自己提取：
 
-方法三：命令行导入
+1. 转写出逐字稿（缓存进 `data/transcript-cache/`）
+2. 本地/云端大模型分析文本，识别销售技巧（钩子/CTA/紧迫感等）
+3. 给每条话术打有效性评分
+4. 写入 `copywriting_patterns` 表，作为后续生成的风格参考
 
-```bash
-node src/copywriting/engine.js --import your-presets.json
-```
-
-### 自动学习话术
-
-Hermes 会自动从每个处理过的视频转录文本中提取话术模式：
-1. 用 Qwen3:8b-chat 分析转录文本
-2. 识别其中的销售技巧（钩子/CTA/紧迫感等）
-3. 评估话术有效性
-4. 生成向量嵌入
-5. 存入记忆库，作为后续生成的风格参考
-
-随着处理的视频增多，Hermes 会越来越贴合你的个人话术风格。
-
----
+随着处理的视频增多，Hermes 会越来越贴合你的个人话术风格。默认没有向量嵌入（`ollama.embeddingModel` 为空即关闭），检索按类型 + 关键词匹配。
 
 ## 七、API 接口文档
 
-### GET /health
-健康检查。
+**鉴权**：服务只绑 `127.0.0.1`。本机同源/回环调用（看板、GLB Studio、`curl`）免密钥放行；
+带非本地 `Origin` 的请求、以及把 host 改成非回环之后的外部请求，必须带 `x-hermes-secret`
+（或 `Authorization: Bearer`），密钥是 `data/.hermes-secret` 里那把随机值，不是出厂的 `hermes-local-secret`。
+下面这些端点全部注册在 `src/orchestrator/index.js`，标 * 的读接口同样要过只读鉴权。
 
-**响应：** `{"ok": true, "service": "hermes", "uptime": <秒>}`
+### 状态
 
-### GET /stats
-查看记忆库统计。
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/health` | 免鉴权。返回 `{"ok":true,"service":"hermes","uptime":<秒>}`，桌面端状态灯和守护都探这个 |
+| GET | `/stats` * | 记忆库统计：视频/爆点/话术计数 + 爆款与直播的完成度、分段数、项目数、Top 主题 |
+| GET | `/style` * | 用户风格画像（聚合后的"内容 DNA"） |
+| GET | `/api/system` * | 运行环境（Node/进程/GPU 栈健康） |
+| GET | `/api/llm-status` * | 当前 LLM 通道与云端降级链状态 |
+| GET | `/api/memory-snapshot` * \| `/memory-brief` * | 记忆库快照 / 精简摘要 |
+| GET | `/dashboard`、`/` | 看板页（`/` 302 跳 `/dashboard`） |
 
-**响应：**
-```json
-{
-  "videos": 5,
-  "highlights": 127,
-  "retentionSignals": 340,
-  "copywritingPatterns": 89,
-  "speakers": 2,
-  "genreDistribution": [{"genre":"gaming","count":80}],
-  "peakTypeStats": [{"peak_type":"audio_peak","avg_intensity":0.72,"count":45}],
-  "copywritingTypeDistribution": [{"pattern_type":"hook","avg_effect":0.78,"count":20}]
-}
-```
+### 投递与分析
 
-### GET /style
-查看用户风格画像（聚合后的"内容 DNA"）。
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/upload/:kind` | `kind=hits\|live`，文件名走 `X-Filename` 或 `?filename=`；落地后由调度器接手 |
+| POST | `/pipeline/analyze-hit` | 立即拆解一条爆款，Body `{"videoPath":"E:/...mp4"}` |
+| POST | `/pipeline/analyze-live` | 立即分析一场直播，Body `{"videoPath":"...","collection":"可选归属"}` |
+| POST | `/pipeline/analyze-cancel` | 中断正在跑的分析（清 busy 标记，避免立刻重试撞 409） |
+| POST | `/pipeline/scan` | 手动催一轮扫描（看板「扫一遍」），带互斥防连点并跑 |
+| GET | `/pipeline/status` * | 调度器状态（是否在跑、队列、并发） |
+| GET | `/pipeline/live-result` * \| `/pipeline/transcript` * | 分段结果 / 逐句稿 |
+| POST | `/pipeline/prioritize` | 调整队列优先级 |
 
-### GET /highlight-config?genre=`<genre>`
-获取爆点检测配置覆盖（学习 3+ 视频后生效）。
+### 粗剪与出片
 
-### POST /webhook
-接收 GLB 事件。
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/pipeline/clip` / `/pipeline/set-selection` / `/pipeline/resume-clip` | 建项目、改选段、确认后继续 |
+| POST | `/pipeline/generate` | 出片（字幕/标题/封面/成片），字段见「桌面端契约」 |
+| POST | `/pipeline/sentence-cut` | 逐句成片，输出在 `output/sentence/`；`GET /api/sentence-cuts` * 取列表 |
+| POST | `/vision-pick-cover` | 视觉模型挑封面 |
+| POST | `/pipeline/cleanup` / `/pipeline/purge-orphans` | 清理过期产物 / 清空壳项目 |
+| POST | `/pipeline/scheduler/pause` / `/pipeline/scheduler/resume` | 暂停/恢复空闲调度 |
 
-**Headers：** `x-hermes-secret: hermes-local-secret`
-**Body：**
-```json
-{
-  "type": "transcription_complete",
-  "data": {
-    "videoPath": "D:/videos/stream.mp4",
-    "transcriptPath": "D:/output/transcripts/stream-transcript.json",
-    "transcript": { "segments": [...] },
-    "genre": "gaming"
-  }
-}
-```
+### 爆款库与反馈
 
-**事件类型：**
-| type | 触发动作 |
-|------|---------|
-| `transcription_complete` | 注册视频 → 提取话术模式 |
-| `highlights_detected` | 学习爆点模式 → 更新风格画像 |
-| `clips_exported` | 生成带货话术 → 写入覆盖文件 |
-| `pipeline_complete` | 完成学习循环 → 更新视频记录 |
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/hits/enqueue` | 手动把视频排进爆款拆解队列 |
+| POST | `/hits/collection` / `/hits/undo-collection` | 归入 / 撤销归入某个 IP 文件夹 |
+| POST | `/hits/delete` / `/hits/delete-collection` / `/hits/dissolve-collection` | 删素材 / 删整个文件夹 / 解散但保留素材 |
+| POST | `/hits/:id/predict` / `/hits/:id/feedback` | 结构预估 / 回填真实表现（`GET /projects/:id/feedback` * 取回） |
+| GET | `/hits/:id/cover` * \| `/hits/:id/transcript` * \| `/api/hits/export` * | 封面 / 逐句稿 / 整库导出 |
+| GET | `/api/collections` * / POST `/api/collections` | IP 文件夹列表与新建；当前选中的见 `/api/active-collection` |
+| GET | `/api/projects` * \| `/api/outputs` * \| `/api/uploads` * | 项目 / 产物 / 上传队列 |
 
-### POST /process
-手动提交视频处理。
+### 记忆与挑选留痕
 
-**Body：** `{"videoPath": "...", "genre": "...", "productInfo": "..."}`
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/highlight/rerank` | 出片台「用爆款记忆重挑片段」的后端，字段见「桌面端契约」 |
+| POST | `/highlight/reject` / `/highlight/drop-piece` | 否决一条 / 摘掉一块，写进桌面端 `review-memory.json` 的否决样例 |
+| GET | `/api/memory-picks` * | 每次按记忆挑句挑了哪些句子（口味核对） |
+| GET/POST | `/api/keep-extra` * | 必留段 |
+| GET/POST/DELETE | `/memory/hotwords` | 热词表（转写纠错用） |
+| GET | `/memory/edit-archives` * / POST `/memory/edit-records` | 你的剪辑改动回流成学习样本 |
+| POST | `/openings/mine` | 从素材里挖开头钩子候选 |
+| POST | `/pipeline/bridge-sync` | 记忆桥手动双向同步（每小时自动跑一次） |
 
-### POST /generate-copy
-直接生成带货话术。
+### 待确认
 
-**Body：** `{"transcript": {...}, "highlights": {...}, "genre": "...", "productInfo": "...", "brandColor": "#ff6e0d"}`
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/queries` * / `/queries/:id` * | 待确认问题 |
+| POST | `/queries/:id/answer` | 回答后流水线继续；30 分钟无回答按默认选项自动继续 |
 
-**响应：**
-```json
-{
-  "hooks": [{"text":"...", "place_at_ms": 0, "type":"hook", "reason":"..."}],
-  "mid_copy": [{"text":"...", "place_at_ms": 15000, "type":"urgency", "reason":"..."}],
-  "ctas": [{"text":"...", "place_at_ms": 30000, "type":"cta", "reason":"..."}],
-  "full_script": "[0s] 钩子文本... [15s] 紧迫感... [30s] CTA..."
-}
-```
+### 配置与云端
 
-### POST /import-copy
-导入话术预设库。
-
----
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| POST | `/api/llm-reload` | 立刻热重载 LLM 配置（不等那 20 秒心跳） |
+| POST | `/api/cloud-test` | 逐个探测已配置的云端通道 |
+| GET/POST | `/api/cloud-asr` * / `/api/cloud-asr/probe` | 云端转写配置 / 真发一段音频验证 |
+| POST | `/pipeline/copy-suggest` | 只要话术建议，不出片 |
 
 ### 桌面端契约（2026-11 加固轮新增，排障先读这里）
 
@@ -474,60 +388,47 @@ Hermes 会自动从每个处理过的视频转录文本中提取话术模式：
 旧键（temp 里同哈希名、纯文件名名）仍可读，命中即兼容。
 ## 八、工作流程详解
 
-### 完整学习循环
+### 一条直播从进来到出片
 
 ```
-用户在 GLB 中导入视频
+素材进 upload/live/（桌面端导入，或 POST /upload/live）
         │
         ▼
-GLB 执行 ASR 转写
+调度器每 30s 扫到 → 转写（复用桌面端已有逐句稿 → 云端 ASR → 本地 sherpa 兜底）
+        │           逐字稿落 data/transcript-cache/（持久，不再放 upload/temp）
+        ▼
+live-analyzer 主题分段 + 钩子打分 + 视觉复核 → live_segments
         │
-        ├─(Webhook)─→ Hermes 接收 transcription_complete
-        │                   │
-        │                   ├─ 注册视频到 SQLite
-        │                   ├─ Qwen3 分析转录文本
-        │                   └─ 提取话术模式 → 存入记忆
+        ├─ 对照 hit_themes / hit_structure 打分（历史爆款拆解的产物）
+        ├─ 拿不准的写 user_queries，看板「待确认」@你；30 分钟不回按默认继续
+        ▼
+clipper 选段 + ffmpeg 裁剪 → clip_projects
         │
         ▼
-GLB 检测爆点 (AI 找爆点)
-        │
-        ├─(Webhook)─→ Hermes 接收 highlights_detected
-        │                   │
-        │                   ├─ 存储每个爆点 (时间/类型/强度/上下文)
-        │                   ├─ 计算 30s 窗口的留存信号
-        │                   │   (节奏/能量/镜头密度/钩子强度)
-        │                   ├─ Qwen3 提取高层节奏模式
-        │                   │   (最佳间隔/能量曲线/情绪弧)
-        │                   └─ 更新用户风格画像 (EMA 加权)
+generator 出字幕(.srt) / 顶部标题 / 封面 → output/finished（逐句成片在 output/sentence）
         │
         ▼
-GLB 导出切片
-        │
-        ├─(Webhook)─→ Hermes 接收 clips_exported
-        │                   │
-        │                   ├─ 从记忆库检索匹配话术
-        │                   ├─ Qwen3 生成话术 (钩子/中间/CTA)
-        │                   ├─ 转换为字幕时段格式
-        │                   └─ 写入 hermes-copywriting.json
+桌面端出片台接手：「用爆款记忆重挑片段」= POST /highlight/rerank，出片 = POST /pipeline/generate
         │
         ▼
-GLB Pipeline 完成
-        │
-        └─(Webhook)─→ Hermes 接收 pipeline_complete
-                            │
-                            └─ 更新视频记录 → 清理状态
+你的采用/否决写回 GLB 的 review-memory.json，同时进 Hermes 记忆库（记忆桥每小时双向同步一次）
 ```
 
-### 从零到聪明的进化曲线
+### 历史爆款怎么变成"记忆"
 
-| 阶段 | 处理视频数 | Hermes 能力 |
-|------|-----------|------------|
-| 冷启动 | 1-2 | 记录数据，开始学习，暂无模式输出 |
-| 初步 | 3-5 | 形成首个风格画像，爆点配置覆盖生效 |
-| 成长 | 6-20 | 话术库丰富，节奏模式稳定，生成质量提升 |
-| 成熟 | 20+ | 完整内容 DNA，生成的话术高度贴合个人风格 |
+```
+upload/hits/ 里的新视频
+        ▼
+ffprobe 元数据 → 转写 → 关键帧 → 大模型结构拆解
+        ▼
+hit_videos（一条视频） + hit_structure（hook_opening/tension_build/peak_moment/…）
+        + hit_themes（产品功效揭秘 / 限时福利 / 用户见证 …）
+        ▼
+以后每次挑段、起标题、写话术，都会拿这些主题做匹配与打分
+```
 
----
+学习是**打分与选段层面**的：记忆影响"这一次挑哪几段、往哪个主题靠、用什么句式"，
+不会去改 GLB 本体的检测参数，也没有"读外部爆点配置"这种开关。
 
 ## 九、故障排查
 
@@ -535,32 +436,51 @@ GLB Pipeline 完成
 
 | 症状 | 原因 | 解决方法 |
 |------|------|---------|
-| `EADDRINUSE: port 17841` | 端口被占用 | 修改 `config/default.json` 中的 `server.port`，或关闭占用进程 |
-| `Cannot find module` | 依赖未安装 | 运行 `npm install` |
-| `Error: better-sqlite3` | 原生模块编译失败 | 确认 Node.js 版本 >= 18，运行 `npm rebuild better-sqlite3` |
+| `EADDRINUSE: port 17841` | 上一次的服务还活着（或有两个守护在抢） | 双击根目录 `停止全家桶.cmd` 再 `启动GLB.cmd`；守护单例锁 17899，第二个守护会自己退出，属正常 |
+| `Cannot find module` | `node_modules` 缺了，或用了和运行时不一致的 Node | 用随包 `GLB\node\node.exe`；重装依赖也要同一个大版本 |
+| `better-sqlite3` 加载失败 | 原生模块编译版本不匹配 | 用 v22 重装：`npm install`，或 `npm rebuild better-sqlite3` |
+| 服务起来了但看板打不开 | 大概率绑了非回环地址或被防火墙拦 | 检查 `server.host` 是否被改成 `0.0.0.0` |
+
+### 看不到任何输出，是不是死了？
+
+不是。服务是零窗口拉起的（`GLB/run-hidden.js` = CREATE_NO_WINDOW），stdout 直接丢弃，
+那个曾经显示启动日志的黑窗口已经不存在了。要确认存活：
+
+```
+浏览器打开 http://127.0.0.1:17841/health     →  {"ok":true,...}
+..
+ode
+ode.exe srchermes.js --status       →  Ollama 连接状态、模型列表、数据库统计、端口
+type ..Hermesdataguard.log                 →  守护最近干了什么
+type ..Hermesdatacrash.log                 →  崩溃留痕（超 1MB 轮转成 crash.log.old）
+```
+
+想实时看日志就前台跑一次：`..\node\node.exe src\hermes.js`。
 
 ### Ollama 相关
 
 | 症状 | 原因 | 解决方法 |
 |------|------|---------|
-| `Ollama is not running` | Ollama 未启动 | 全家桶根目录双击 `启动GLB.cmd` 选 [1] |
-| `LLM 未返回内容` | 模型选错 | 确保 GLB 中选 `qwen3:8b-chat`（带 -chat 的非思考版） |
-| 生成很慢 | 首次推理加载模型 | 正常现象，首次约 30-60 秒，后续秒级 |
+| `Ollama is not running` / 算力灯红 | Ollama 没起 | 双击根目录 `启动GLB.cmd`（没有菜单，直接一键起全套）；或 `GLB\Ollama\ollama.exe serve` |
+| 端口通、模型列表是空的 | 官网装的**桌面版 Ollama** 抢了 11434，读的是 `%USERPROFILE%\.ollama\models` | 禁用桌面版自启（本机已把启动项改名 `Ollama.lnk.disabled-20261111`），再「停止全家桶」→「启动GLB」 |
+| 隐藏启动报 `0x800700E8` | 系统默认终端是 Windows Terminal，控制台别名把启动搞崩 | 把 `HKCU\Console\%%Startup` 的 `DelegationConsole`/`DelegationExe` 钉回 conhost（零 GUID），详见全家桶 `GLB\说明.txt` |
+| `LLM 未返回内容` | 模型名没带 `-chat`，拿到的是思考版/基础版 | 用 `qwen3:8b-chat` |
+| 首次推理很慢 | 加载模型 | 正常，首次约 30-60 秒，后续秒级 |
+| 报 CUDA OOM 但健康检查正常 | 残留的 `llama-server.exe` 僵尸进程吃光显存 | `停止全家桶.cmd` 会一起清；`start-glb.cmd` 启动时也会先清一遍 |
 
-### Webhook 不触发学习
+### 云端长直播不转写 / 报 401
 
-1. 确认 Hermes 服务在运行：`http://127.0.0.1:17841/health`
-2. 确认 GLB Webhook URL 填写正确
-3. 确认密钥一致（`hermes-local-secret`）
-4. 查看 Hermes 控制台输出是否有事件接收日志
-5. 如果 GLB 不支持 Webhook，依赖文件监听方式即可
+401 = key 的问题（无效或过期），不是模型问题：`..
+ode
+ode.exe scriptssetup-cloud.mjs test` 逐条探，
+`test-asr` 真发一段音频验。超时/`fetch failed` 才是代理的问题 —— 启动脚本会把系统代理导出给子进程，
+改过代理设置后重新「启动」一次。云端整条链路挂掉时会自动回落本地 sherpa + 本地模型，慢但能出结果。
+当前随包的 key 处于 401 失效状态，需要换。
 
-### 文件监听不触发
+### 想再按记忆挑一遍片段，该点哪里？
 
-1. 确认 `config/default.json` 中的目录路径正确
-2. 确认目录存在且有写入权限
-3. 确认 GLB 的输出文件名包含 `transcript` 或 `highlight`（JSON 文件）
-4. 视频文件扩展名在 `.mp4/.mov/.mkv/.webm` 范围内
+出片台的「用爆款记忆重挑片段」（`POST /highlight/rerank`）是唯一的手动入口，没有第二套重挑路径。
+首次分析由调度器在素材落地后自动完成；某一步失败的错误面板里「重试」重跑当前这一步。
 
 ### 数据库重置
 
@@ -570,18 +490,17 @@ copy data\hermes.db data\hermes.db.bak
 
 # 重置（删除后重启会自动重建）
 del data\hermes.db
-node src\memory\store.js --init
+..\node\node.exe src\memory\store.js --init
 ```
 
-### 查看当前状态
+逐字稿缓存是独立的一层，清它不需要动库：删 `data\transcript-cache\*.json` 即可（下次分析重转写）。
 
-```bash
-node src\hermes.js --status
+### 改代码之后
+
 ```
-
-输出 Ollama 连接状态、模型列表、数据库统计、端口信息。
-
----
+cd GLB\Hermes
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 343 个，不需要任何服务在跑
+```
 
 ## 许可证
 
@@ -591,11 +510,16 @@ AGPL-3.0-only — 与 GLB 保持一致，自由使用、修改、分发。
 
 ## 技术栈
 
-| 组件 | 技术 | 版本 |
-|------|------|------|
-| 运行时 | Node.js | >= 18 |
+| 组件 | 技术 | 版本/默认值 |
+|------|------|------------|
+| 运行时 | Node.js（全家桶便携版） | 要求 >= 18，实际随包 v22 |
 | Web 服务 | Express | 4.21 |
 | 数据库 | better-sqlite3 (SQLite) | 11.x |
-| 文件监听 | chokidar | 3.6 |
-| AI 推理 | Ollama + Qwen3 8B | 0.32.9 |
-| 向量检索 | 余弦相似度 (Float32Array) | — |
+| 本地推理 | Ollama + qwen3:8b-chat（视觉 qwen2.5vl:7b） | ollama 0.32.9 |
+| 云端推理 | OpenAI 兼容中转的长上下文引擎；备用 DeepSeek / Zen | 默认 key 失效（401），待更换 |
+| 语音转写 | 桌面端复用 → 云端 ASR → 本地 sherpa-onnx 兜底 | `sherpa-onnx-node` |
+| 视频处理 | 全家桶自带 ffmpeg/ffprobe | — |
+| 逐字稿缓存 | 文件 JSON，`data/transcript-cache/` | 持久，随打包走 |
+| 向量检索 | 余弦相似度 | **默认关闭**（`embeddingModel` 为空即降级为类型/关键词匹配） |
+| 遗留依赖 | chokidar 3.6 | 代码里没有使用，历史设计残留 |
+

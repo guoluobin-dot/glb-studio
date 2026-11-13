@@ -1,16 +1,20 @@
 ﻿GLB Studio + Ollama 绿色全家桶 —— 换电脑部署说明
 ==================================================
 
-这个压缩包解压即用，不需要安装、不需要管理员权限、不需要注册表。
-本包已包含：主程序 + 本地模型 + 算法引擎 + 便携 Node 运行时 + 你的记忆库数据。
-体积约 16.3 GB，解压后建议放在 D 盘。
+这个压缩包解压即用，不需要安装、不需要管理员权限。
+本包已包含：主程序 + 本地模型 + 算法引擎 + 便携 Node 运行时 + 你的记忆库数据和逐字稿缓存。
+体积约 16 GB，解压后需要约 17 GB 磁盘空间。
+（例外：两处“当前用户”级的系统设置见最后【开机自启与系统设置】一节，换到新机器建议照做一遍。）
 
 
 【第一步：解压】
 
 把压缩包解压到一个固定目录，例如 D:\GLB
-注意：解压路径不要包含中文、空格或特殊字符。
-解压需要约 16.3 GB 磁盘空间，请确认目标盘剩余空间至少 20 GB。
+解压需要约 17 GB 磁盘空间，请确认目标盘剩余空间至少 20 GB。
+
+路径建议用纯英文、无空格（例如 D:\GLB）。带中文的目录名当前实测也能跑
+（这台机器就装在 E:\GLB-Studio-绿色全家桶-16GB），但脚本一律是英文名、
+内部逻辑全走 ASCII，避开中文路径能少踩控制台代码页的坑。
 
 重要：不要嵌套成 D:\GLB\GLB\GLB 这种多层结构。
 解压后应该正好是这样一层：
@@ -21,42 +25,57 @@
     D:\GLB\node\node.exe
 
 
-【第二步：填写 API 密钥】（必须做一次）
+【第二步：填 API 密钥】（必须做一次）
 
-出于安全考虑，本包【没有】包含你的 API 密钥，需要自己填一次。
+压缩包里带着上次用的密钥文件，但那两把 key 现在返回 401（已失效/过期），
+必须换成你自己的。不填也能跑：短片段一律走本地 Ollama 模型；
+只有分析长直播才用得到云端。
 
-打开文件：
+推荐用自带脚本改（一条命令，顺带把 key 同步进桌面端「引擎」面板，两边不会打架）：
+    cd /d D:\GLB\Hermes
+    ..\node\node.exe scripts\setup-cloud.mjs gemini <key> [baseUrl] [模型]
+    ..\node\node.exe scripts\setup-cloud.mjs asr <baseUrl> <key> <音频模型> [语言]
+    ..\node\node.exe scripts\setup-cloud.mjs list        # 看现在配了哪些通道
+    ..\node\node.exe scripts\setup-cloud.mjs test         # 逐个探测云端 LLM
+    ..\node\node.exe scripts\setup-cloud.mjs test-asr     # 真发一段音频验证音频接口
+
+要手改也行，文件是：
     D:\GLB\Hermes\config\secrets.local.json
-
-内容填成这样（把引号里的内容换成你自己的 key）：
+内容形如（换成你自己的 key；用不到的那行删掉即可）：
 {
-  "DEEPSEEK_API_KEY": "sk-你的DeepSeek密钥",
-  "GEMINI_API_KEY": "sk-你的Gemini密钥"
+  "GEMINI_API_KEY": "你的云端 LLM 密钥",
+  "CLOUD_ASR_API_KEY": "你的语音转写密钥",
+  "DEEPSEEK_API_KEY": "可选备用通道，不填不影响"
 }
 
 注意：
 - 文件名必须是 secrets.local.json，不要改名。
-- 用记事本另存为时，编码选 UTF-8，不要选 ANSI。
-- 结尾不要多逗号。
-- 只有用云端 API 分析长直播时才需要这个；
-  短片段走本地 Ollama 模型，不填也能跑。
+- 用记事本另存为时编码选 UTF-8，不要选 ANSI；结尾不要多逗号。
+- 中转地址/模型名不在这里，在 config\default.json 的 gemini 与 analyzer.cloudAsr 两节。
+- 改完约 20 秒内自动热重载，不用重启服务。
 
 
 【第三步：启动】
 
-双击  D:\GLB\start-glb.cmd
+双击  D:\GLB\start-glb.cmd（或根目录的「启动GLB.cmd」，同一个东西）
 
-它会依次拉起三个东西：
+它会依次拉起：
     Ollama 模型服务（端口 11434）
-    Hermes 算法服务（端口 17841）
+    Hermes 守护 + Hermes 算法服务（端口 17841）
     GLB Studio 界面
 
-大约 13 秒后全部就绪，会提示 READY。
-全程不留黑窗口：双击后启动脚本一闪而过，后台服务（Ollama/守护/Hermes）
-静默运行，约十几秒后 GLB Studio 界面自己弹出。就绪与否看界面右上角状态灯。
+全程不留黑窗口：双击后启动脚本一闪而过，把活交给隐藏进程后自己退出，
+后台服务静默运行，界面随后自己弹出。**没有“READY”提示，也没有需要你盯着的等待窗口**
+（以前那个窗口常被误关，一关就把后面的“打开界面”掐掉了，所以现在不再等就绪探测）。
+就绪与否看界面右上角状态灯：Hermes（算法）与 Ollama（本地模型）各一盏。
 启动失败会弹对话框，详情写 GLB\start-error.log。
 
+直接双击 D:\GLB\GLB\GLB Studio.exe 也可以：主进程会自己找到全家桶根目录把服务拉起来。
+
 结束时双击  D:\GLB\stop-glb.cmd  一键全停。
+
+换到新机器/换盘符不用改配置：config\default.json 里写死的老绝对路径只要不存在，
+服务启动时会自动回退到全家桶内的相对目录并把目录建出来（Hermes\src\utils\bundle-paths.js）。
 
 
 【本机硬件要求】
@@ -65,7 +84,11 @@
     联想 Y7000P 2024（RTX 4060 8GB / 32GB 内存 / Win11 64位）
 
 显存 8GB 时：短片段本地分析没问题；
-长直播（30分钟以上、约 16000 字以上）会自动转云端，不需要手动切换。
+整场素材达到“长直播”形态会自动转云端长上下文引擎，不需要手动切换。判定条件
+（任一命中即走云端，代码见 Hermes\src\llm\engine-selector.js）：
+  - 时长 ≥ 45 分钟，且语音量不是"几乎没说话"
+  - 逐句稿字数超过本地模型的安全窗口（按配置里真实请求的窗口算，不是模型上限）
+  - 本地装得下但按实测速度要跑几十分钟，等不起
 
 显存更低或没有独显的机器也能跑，但只能走云端 API，速度取决于网络。
 
@@ -73,31 +96,37 @@
 【文件夹里有什么】
 
     GLB\            主程序 GLB Studio（AI 直播切片/成片/云合集/动态发布台）
-    Ollama\         本地 Ollama 模型服务
+    Ollama\         本地 Ollama 模型服务（ollama 0.32.9）
     Ollama\models\  本地模型：qwen3:8b-chat + qwen2.5vl:7b
     Hermes\         算法引擎，负责转写/切片/爆点分析/学习/记忆
-    Hermes\data\    你的爆款记忆库（hermes.db）已一并带走
+    Hermes\data\    爆款记忆库 hermes.db + 逐字稿缓存 transcript-cache\，都已随包带走
     node\           便携 Node 运行时 v22，无需另装 Node
-    GLBUserData\    你的项目数据、爆款记忆库、界面配置
-    output\         成片输出目录（空目录，界面会自动往这里写）
-    hermes-guard.js 守护进程：探测 Hermes 存活，不存活立即拉起
+    GLBUserData\    项目数据、界面配置、sherpa 本地转写模型（渲染缓存与登录态不随包走）
+    output\         成片输出目录（transcripts/highlights/clips/draft/finished/sentence）
+    hermes-guard.js 守护进程：每 60 秒探一次 Hermes 与 Ollama，探不到就拉起
+    run-hidden.js   零窗口拉起服务的帮手，删了就会开始弹黑窗
     start-glb.cmd   启动入口（双击这个）
     stop-glb.cmd    一键全停
 
-已被清理掉的内容（换电脑不需要）：
-    Hermes\data\frames\        抽帧缓存 188MB，运行时自动重建
-    Hermes\data\*.bak-before-* 数据库备份 20MB
-    *.tmp-*                    主题测试临时文件 246 个
-    Hermes\.git\               仓库历史
-    密钥文件                   见第二步
+打包时被排除的内容（换电脑不需要）：
+    GLB/Hermes/upload/temp        上传分片中间产物（本机保留 7 天，会自动重建）
+    GLB/Hermes/data/frames        抽帧缓存，运行时自动重建
+    GLB/Hermes/data/.tmp-*        临时文件
+    GLB/GLB/resources/app.asar.bak*  改界面用的回滚备份（两份 180MB）
+    GLB/GLBUserData/render-cache、Local Storage、Session Storage、Network、shared_proto_db
+                                    Electron 登录态，换机器没用（GLBUserData 其余内容都带走）
+    *.log / *.db-wal / *.db-shm   日志与 SQLite 未落盘的旁路文件
+    GLB-Studio-portable-*.zip     上一次的成品包
+    （密钥文件 secrets.local.json 没有被排除，它在包里，只是那两把 key 已经失效，见第二步）
 
 
 【两个服务的端口】
 
     Ollama  http://localhost:11434      模型推理
     Hermes  http://127.0.0.1:17841      算法服务
+    守护单例锁 127.0.0.1:17899（第二个守护实例自己退出，属正常）
 
-界面右上角有三个状态灯：引擎 / 算力 / 本机
+界面右上角状态灯对应上面两个服务：
     全灰 = 主程序没连上
     红灯 = 对应服务没起
 双击 start-glb.cmd 会自动把缺的都补上。
@@ -105,42 +134,62 @@
 
 【素材和成片的目录】
 
-素材目录：C:\Users\<你的用户名>\Videos\GLB
-成片目录：D:\GLB\output（也可以在界面里改）
+素材没有固定目录：在界面里手动导入/拖入，什么路径都行，
+但必须落在服务允许的白名单内，否则会被拒绝。白名单见
+Hermes\config\default.json 的 security.extraAllowedDirs，当前放开整个 E 盘和全家桶目录。
+换电脑后如果素材放在别的盘，把这一项加上新盘符，或者把素材挪进全家桶目录。
 
-安全边界：只接受这些目录里的素材，其他路径会被服务拒绝。
-换电脑后如果用户名变了，素材目录会跟着变，
-需要在界面里重新选一次目录。
+成片目录：D:\GLB\output（全家桶用的就是这个）；也可以在界面里改。
+注意桌面端出厂默认的导出目录是 %USERPROFILE%\Videos\GLB\output，
+换机器后在界面里确认一次输出位置，别让成片写到系统视频目录里去。
 
 
 【排障】
 
 1. 双击 start-glb.cmd 一闪而过
-   → 右键 start-glb.cmd → 属性 → 勾选"解除锁定"（如果有这个选项）
+   → 这是设计如此（启动器把活交给隐藏进程后自己退出），不是坏了。
+     等十几秒看界面有没有弹出；没弹就去界面里看状态灯，或看 GLB\start-error.log。
+     如果确实被系统拦了：右键 start-glb.cmd → 属性 → 勾选"解除锁定"（如果有这个选项）
 
 2. 界面打开了但一直报"连接失败"
-   → 说明 Hermes 或 Ollama 没起来，重新双击 start-glb.cmd
+   → Hermes 或 Ollama 没起来。双击 stop-glb.cmd 全停，再双击 start-glb.cmd。
 
 3. 模型很慢或报显存不足
-   → 说明有残留的 llama-server 进程占着显存。
-     双击 stop-glb.cmd 全停，等 10 秒，再双击 start-glb.cmd。
-     start-glb.cmd 本身也会自动清理残留进程。
+   → 有残留的 llama-server 进程占着显存（健康检查仍然显示正常，最容易误判）。
+     stop-glb.cmd 全停，等 10 秒，再 start-glb.cmd。启动脚本自己也会清一遍。
 
 4. 看日志
-   Hermes\data\guard.log        守护进程日志
-   Hermes\data\crash.log       崩溃日志
+    Hermes\data\guard.log        守护进程动作
+    Hermes\data\crash.log        服务崩溃留痕
+    GLB\start-error.log          启动失败原因
 
-5. 画面卡在"引擎"红灯
-   → 先确认 secrets.local.json 填对了，再重启。
+5. 引擎灯红 / 分析全部失败
+   → 先分清两件事：灯红说明 Hermes 服务没起（17841 探不通），和 key 没关系，
+     按第 2 条「停止再启动」。key 只在长直播走云端时才用到，失效时报 401，
+     灯不会因此变红；短片段走本地模型，key 是坏的也能出片。
+
+6. 自检
+   cd /d D:\GLB\Hermes && ..\node\node.exe scripts\run-tests.mjs
+   全量单测 343 个，不需要任何服务在跑。
 
 
-【关于开机自启】
+【开机自启与系统设置】
 
-HermesAutostart.vbs 是开机自启用的，需要你手动配置一次：
-    Win+R → 输入 shell:startup → 回车
-    把 HermesAutostart.vbs 拖进去
+1. HermesAutostart.vbs 是开机自启用的，需要你手动配置一次：
+     Win+R → 输入 shell:startup → 回车
+     把 HermesAutostart.vbs 拖进去
+   不配也不影响使用，每次手动双击 start-glb.cmd 即可。
 
-不配也不影响使用，每次手动双击 start-glb.cmd 即可。
+2. 如果新机器上装过官网的 Ollama 桌面版，请**禁用它的开机自启**。
+   它常驻时会占住 11434，/api/tags 照样回 200，但它读的是 %USERPROFILE%\.ollama\models
+   （空目录），全家桶自带的模型没人读 —— 表现和 Ollama 没起一模一样：
+   分析全部失败、队列一片 pending。本机的自启项已改名成
+   Startup\Ollama.lnk.disabled-20261111，新机器照此办理。
+
+3. 默认终端不要用 Windows Terminal。它是默认终端时，隐藏启动的服务会报 0x800700E8。
+   修正方法（只影响当前用户，不需要管理员权限）：把
+     HKCU\Console\%%Startup 的 DelegationConsole / DelegationExe
+   都设成零 GUID {00000000-0000-0000-0000-000000000000}，也就是回到 conhost。
 
 
 【许可】

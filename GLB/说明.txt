@@ -2,27 +2,36 @@
 ===========================================
 
 【你只需要做什么】
-  绿色压缩包解压即用，不需要安装、不需要管理员权限、不需要注册表。
+  绿色压缩包解压即用，不需要安装、不需要管理员权限。
   整套约 16 GB（含本地模型），请放在剩余空间充足的盘上。
+  唯一的例外是本机做过两处“当前用户”级的系统设置修正（不需要管理员权限）：
+    1) 默认终端钉回 conhost，见下面【默认终端】一节；
+    2) 桌面版 Ollama 的开机自启已禁用，见下面【别让桌面版 Ollama 抢端口】一节。
 
 【日常怎么用】
   双击全家桶根目录的「启动GLB.cmd」（或本目录的 start-glb.cmd，效果一样）
-  → 依次拉起 Ollama + 守护 + Hermes + 界面，两个服务都就绪才提示完成
-  （全程不留黑窗口：启动脚本一闪而过，服务静默后台，界面十几秒后自己弹出；
-  就绪与否看界面状态灯；出错会弹框并写 GLB\start-error.log）
+  → 依次拉起 Ollama + 守护 + Hermes + 界面
+  （全程不留黑窗口：启动器把工作交给 run-hidden.js 拉起的隐藏进程后自己立刻退出，
+    一闪而过，没有可以误关的东西；服务静默后台，界面随后自己弹出。
+    启动脚本不再等“全部就绪才提示完成”——以前那个可见的等待窗口会被用户顺手关掉，
+    正好把后面的“打开界面”那一步掐掉。就绪与否看界面右上角状态灯；
+    出错会弹框并写 GLB\start-error.log）
+  直接双击 GLB\GLB\GLB Studio.exe 也行：主进程会自己找到全家桶根目录把服务拉起来
   结束时双击根目录的「停止全家桶.cmd」一键全停
-  （守护 hermes-guard.js 只负责在 Hermes/Ollama 探不到时拉起来，
+  （守护 hermes-guard.js 每 60 秒一轮，只负责在 Hermes/Ollama 探不到时拉起来，
     不会替你清理上一次的残留进程 —— 界面发红灯先「停止」再「启动」）
 
 【文件夹里有什么】
   GLB\GLB Studio.exe    主程序（AI 直播切片/成片/云合集 + 本地状态监控台）
-  Ollama\               本地模型服务（qwen3:8b-chat + qwen2.5vl:7b）
+  Ollama\               本地模型服务（qwen3:8b-chat + qwen2.5vl:7b，ollama 0.32.9）
   Hermes\               算法引擎：转写/切片/爆点分析/学习/记忆，端口 17841
   Hermes\data\          爆款记忆库 hermes.db + 守护日志 guard.log
+  Hermes\data\transcript-cache\  逐字稿缓存（持久；换电脑随包一起走，旧素材不用重转写）
   node\                 便携 Node 运行时 v22（所有脚本都用它，不碰系统 Node）
-  GLBUserData\          sherpa 本地转写模型、渲染缓存、项目数据
+  GLBUserData\          sherpa 本地转写模型、项目数据、界面配置（render-cache 只在本机用）
   output\               转写/切片/成片输出目录
-  hermes-guard.js       守护进程（看护 Hermes 与 Ollama）
+  hermes-guard.js       守护进程（同时看护 Hermes 与 Ollama）
+  run-hidden.js         零窗口拉起服务的帮手（CREATE_NO_WINDOW），别删
   start-glb.cmd / stop-glb.cmd / stop-glb-stack.ps1   真正的启动/停止逻辑
   HermesAutostart.vbs   开机自启（可选）
   换电脑部署说明.txt     把这套搬到别的机器时先看这个
@@ -34,23 +43,53 @@
   所以逻辑一律放英文名文件，中文名的「启动GLB.cmd」「停止全家桶.cmd」
   只是转发壳，方便按中文习惯双击。
 
+【默认终端】
+  Windows Terminal 被设成默认终端时，隐藏启动的服务会报 0x800700E8 起不来。
+  已把 HKCU\Console\%%Startup 的 DelegationConsole / DelegationExe 钉回 conhost
+  （零 GUID {00000000-0000-0000-0000-000000000000}）。别改回 Windows Terminal，
+  否则全家桶会以“静默失败”的方式回来找你。
+
+【别让桌面版 Ollama 抢端口】
+  官网装的 Ollama 桌面版一开机就占住 11434，/api/tags 照样回 200，
+  但它读的是 %USERPROFILE%\.ollama\models —— 那里是空的，全家桶自带的模型躺在
+  Ollama\models 里没人读，表现和 Ollama 根本没起一模一样：分析全部失败、队列一片 pending。
+  本机的自启项已改名成 Startup\Ollama.lnk.disabled-20261111，不要恢复它。
+
 【服务端口】
   Ollama  http://localhost:11434  模型推理（qwen3:8b-chat / qwen2.5vl:7b）
   Hermes  http://127.0.0.1:17841  算法服务（转写/爆点/成片/记忆）
   守护单例锁 127.0.0.1:17899（第二个守护实例会自己退出，属正常）
 
 【素材与出片】
-  成片目录：GLB\output（transcripts / highlights / clips / draft / finished）
-  允许读取的素材范围见 Hermes\config\default.json 的 security.extraAllowedDirs
+  成片目录：GLB\output（transcripts / highlights / clips / draft / finished / sentence）
+  素材不要求放在某个固定目录：界面里手动导入/拖入即可，但路径必须落在白名单内，
+  见 Hermes\config\default.json 的 security.extraAllowedDirs
   （目前放开整个 E 盘和全家桶目录，收紧过窄会拒掉合法素材）
+  桌面端“输出目录”的出厂默认是 %USERPROFILE%\Videos\GLB\output，
+  全家桶用的是桶内 GLB\output，换电脑后在界面里确认一次即可。
 
 【云端 API 密钥】
-  只在分析长直播时用到，放在 Hermes\config\secrets.local.json（不进版本库）。
-  改完用 node scripts\setup-cloud.mjs test / test-asr 验证（详见根目录 README）。
+  只在分析长直播时用到（短片段一律走本地模型）。密钥放 Hermes\config\secrets.local.json
+  （不进版本库），三个变量：GEMINI_API_KEY（长上下文 LLM）、CLOUD_ASR_API_KEY（云端转写）、
+  DEEPSEEK_API_KEY（可选备用通道，当前没配）。
+  随包带的这两把现在返回 401（key 无效/过期），是待更换状态，不是“已配好可用”。
+  改完用 ..\node\node.exe scripts\setup-cloud.mjs test / test-asr 验证（详见根目录 README）。
+  改完约 20 秒内自动热重载，不用重启服务。
+
+【找爆款只有一个入口】
+  出片台的「用爆款记忆重挑片段」（后端 POST /highlight/rerank，确定性打分、不烧大模型）。
+  首次分析在素材上传后由调度器自动做；某一步失败时错误面板里的「重试」重跑当前这一步。
+
+【自检】
+  全量单测 343 个，不需要任何服务在跑：
+    cd Hermes && ..\node\node.exe scripts\run-tests.mjs
 
 【排障】
-  界面右上角三个状态灯：引擎 / 算力 / 本机
+  界面右上角状态灯对应两个服务：Hermes（算法，17841）与 Ollama（本地模型，11434）
   全灰 = 主程序没连上；红灯 = 对应服务没起 → 双击「停止全家桶.cmd」再「启动GLB.cmd」
-  看日志：Hermes\data\guard.log（守护动作）、Hermes\data\sidecar.log
+  看日志：Hermes\data\guard.log（守护动作）、Hermes\data\crash.log（崩溃留痕）、
+          GLB\start-error.log（启动失败）
   显存被吃光（CUDA OOM 但健康检查正常）= 残留 llama-server 进程，
   start-glb.cmd 启动时会自动清理，也可手动跑「停止全家桶.cmd」
+  云端报 401 = key 的问题（换 key）；报超时/fetch failed = 代理的问题，
+  启动脚本会把系统代理导出给子进程，改过代理设置后重新「启动」一次

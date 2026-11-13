@@ -660,6 +660,29 @@ Generate 3 title options. Output as specified JSON.`;
           if (!text.trim()) continue;
           // 只保留与该子区间有实际重叠的句子
           if (te <= cutStart || ts >= cutEnd) continue;
+          /*
+           * 2026-11-13 词级对齐：删掉的半句不许留在字幕上。
+           * 以前这里是整句按比例插值——一句 30 秒只保留最后 5 秒时,成片一开头
+           * 就把整句念完,画面、声音、字幕三张皮,正是用户说的"删除后播放还是
+           * 从删除结尾的前一句开始播"。现在只让落在保留子区间里的词参与成行。
+           */
+          const wordRows = this._wordRowsInCut(t, cutStart, cutEnd);
+          if (wordRows) {
+            let placed = false;
+            for (const w of wordRows) {
+              const ws = Math.max(w.start, cutStart);
+              const we = Math.min(w.end, cutEnd);
+              if (we <= ws) continue;
+              rows.push({
+                start: cutAcc + (ws - cutStart),
+                end: cutAcc + (we - cutStart),
+                text: w.text,
+              });
+              placed = true;
+            }
+            // 词全被裁光的边界句:退回整句插值,别把字幕整条弄丢
+            if (placed) continue;
+          }
           const from = Math.max(ts, cutStart);
           const to = Math.min(te, cutEnd);
           rows.push({
@@ -1677,12 +1700,24 @@ Output design JSON.`;
         text,
       }];
     }
+    // 分组规则抽到 _groupWordRows，裁剪分支要拿同一套规则去裁词
+    const out = this._groupWordRows(words);
+    return out.map((r) => ({ ...r, start: r.start + offset, end: r.end + offset }));
+  }
+
+  /**
+   * 词级成行的唯一规则（2026-11-13 抽出）：≤14 字 / ≤4 秒 一条，
+   * 时间取首词起点到末词终点。无裁剪与逐句裁剪两条路径共用，避免两套规则漂移。
+   * 入参 words 需按时间升序，返回**源素材时间轴**上的短句。
+   */
+  _groupWordRows(words) {
     const out = [];
     let cur = null;
     for (const w of words) {
       const ws = Math.round((Number(w.startSec) || 0) * 1000);
       const we = Math.round((Number(w.endSec) || 0) * 1000);
       const wt = String(w.text || '').trim();
+      if (!wt) continue;
       if (!cur || we - cur.start > 4000 || (cur.text.length + wt.length) > 14) {
         if (cur) out.push(cur);
         cur = { start: ws, end: Math.max(we, ws + 400), text: wt };
@@ -1692,7 +1727,24 @@ Output design JSON.`;
       }
     }
     if (cur) out.push(cur);
-    return out.map((r) => ({ ...r, start: r.start + offset, end: r.end + offset }));
+    return out;
+  }
+
+  /**
+   * 逐句裁剪后的词级字幕（2026-11-13）：先拿保留子区间过滤词，
+   * 再用同一套分组规则成行——被删掉的词根本不该出现在成片里。
+   * 返回 null 表示这句没有可用的词级时间戳（云端稿/老稿），调用方退回整句插值。
+   */
+  _wordRowsInCut(t, cutStart, cutEnd) {
+    const kept = (Array.isArray(t.words) ? t.words : [])
+      .filter((w) => String(w.text || '').trim())
+      .filter((w) => {
+        const ws = Math.round((Number(w.startSec) || 0) * 1000);
+        const we = Math.round((Number(w.endSec) || 0) * 1000);
+        return we > cutStart && ws < cutEnd;
+      });
+    if (!kept.length) return null;
+    return this._groupWordRows(kept);
   }
 
   /**
