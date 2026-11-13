@@ -171,6 +171,10 @@ export class DeepAnalyzer {
 
   /** 逐块清洗：修正错别字 + 标 keep/drop。opts.dedupRepeat=false 时关闭语义去重（重复句也保留）。 */
   async _cleanTranscript(segs, opts = {}) {
+    // 清洗是把逐句稿编号成 "[12.3s] 文本" 喂给模型的，模型有时把标签一起抄回正文，
+    // 于是标签被写进深度清洗缓存，一路带到爆款挑选列表里（实测 34 条中 3 条带标签）。
+    // 标签属于喂料格式、不是内容，回写前一律剥掉；剥完为空则用原句。
+    const stripLabel = (t) => String(t || '').replace(/^\s*\[\d+(?:\.\d+)?s?\]\s*/i, '').trim();
     const out = [];
     for (let b = 0; b * CLEAN_CHUNK_SEGS < segs.length; b++) {
       const chunk = segs.slice(b * CLEAN_CHUNK_SEGS, (b + 1) * CLEAN_CHUNK_SEGS);
@@ -192,7 +196,7 @@ export class DeepAnalyzer {
         seen.add(r.i);
         out.push({
           start: orig.start, end: orig.end,
-          text: typeof r.text === 'string' && r.text.trim() ? r.text.trim() : orig.text,
+          text: stripLabel(r.text) || orig.text,
           keep: r.keep !== false, reason: r.reason || 'keep',
         });
       }

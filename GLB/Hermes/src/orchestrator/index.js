@@ -206,6 +206,9 @@ function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts 
   };
   // 直播互动清理：开启时整句剪掉（用户要求：直播间、灯牌点亮、预约直播等不进粗剪）
   const INTERACT = ['灯牌', '点亮', '预约', '粉丝团', '关注主播', '点个关注', '点关注', '加关注', '关注一下', '关注一波', '扣个', '公屏', '小心心', '小礼物', '刷礼物', '礼物刷起来', '点点关注', '进直播间', '欢迎来到直播间', '欢迎新来的', '评论区扣', '打在公屏', '点赞关注'];
+  // 2026-11-13 补：记忆库里"这段不要了"的弃段实测就是这类口令句
+  // （"你自己觉得好的同学你就给我打出一个字"当时被挑进了成片），词表缺这批"打字/扣数字/飘屏"指令。
+  INTERACT.push('给我打出', '打出一个', '打个字', '扣1', '扣 1', '打1', '飘个', '飘屏', '刷起来', '想要的扣');
   // 防误杀：长教学句即使含"点亮/关注"这类词也不算互动（例：共鸣位置要点亮起来）
   const TEACHY = (t) => t.length >= 15 && TEACH.some((k) => t.includes(k));
   const isInteract = (t) => interactionClean && INTERACT.some((k) => t.includes(k)) && !TEACHY(t);
@@ -223,7 +226,9 @@ function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts 
   let interact = 0, dup = 0, junk = 0;
   const emoScore = (t, sc) => (String(t).match(/[！!真的特别最]/g) || []).length + (sc >= 6 ? 1 : 0);
   for (const s of rawSegs) {
-    const text = String(s.text || '').trim();
+    // 剥掉喂给模型时的行首时间标签：清洗环节把逐句稿编号成 "[4019.9s] 文本"，
+    // 模型有时把标签一起抄回正文，一路带进深度清洗缓存和挑选列表（实测 3/34 条中招）。
+    const text = String(s.text || '').replace(/^\s*\[\d+(?:\.\d+)?s?\]\s*/i, '').trim();
     if (!text) continue;
     if (isJunkSentence(text)) { junk++; dropped.push([s.start, s.end]); continue; }
     if (isInteract(text)) { interact++; dropped.push([s.start, s.end]); continue; }

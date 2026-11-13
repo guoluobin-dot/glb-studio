@@ -48,3 +48,43 @@ test('缓存兜底路径：读取器输出即毫秒，禁止二次量级猜测',
   assert.match(around, /rawSegs = list;/, '兜底必须直接采用读取器结果');
   assert.doesNotMatch(around, /rawSegs\s*=\s*norm\.list/, '不得对读取器输出再套 normalizeToMs');
 });
+
+/* 下面两条是 2026-11-13 审计爆款挑选列表后补的：
+ *   1) 清洗环节把逐句稿编号成 "[4019.9s] 文本" 喂模型，模型偶尔把标签一起抄回正文，
+ *      标签于是被写进深度清洗缓存并出现在挑选列表里（实测 34 条中 3 条中招）；
+ *   2) "你自己觉得好的同学你就给我打出一个字"这类口令句被挑进成片，
+ *      而记忆库里的弃段记录恰恰就是这种互动话术。 */
+function loadPicker() {
+  const fi = SRC.indexOf('function memorySentenceSegments');
+  assert.ok(fi >= 0, 'memorySentenceSegments 必须存在');
+  const fj = SRC.indexOf('\n}', fi);
+  const isJunkSentence = (t) => {
+    const x = String(t || '').replace(/\s/g, '');
+    const cjk = (x.match(/[\u4e00-\u9fff]/g) || []).length;
+    const latin = (x.match(/[A-Za-z]/g) || []).length;
+    return cjk === 0 || (cjk <= 1 && latin >= 6);
+  };
+  return new Function('isJunkSentence', 'return ' + SRC.slice(fi, fj + 2))(isJunkSentence);
+}
+
+test('喂料用的行首时间标签不得留在挑选文本里', () => {
+  const fn = loadPicker();
+  const rows = fn('测试.mp4', [
+    { start: 4019900, end: 4027500, text: '[4019.9s] 就老师今天给大家讲一下气息怎么往下沉' },
+  ], 'mid', [{ kw: '气息', w: 3, theme: '气息与腹式呼吸' }], [], {});
+  const kept = rows.find((r) => r.text.includes('气息'));
+  assert.ok(kept, '正常教学句不能因为带标签被丢掉');
+  assert.ok(!/^\[\d/.test(kept.text), '挑选文本仍带着喂料标签: ' + kept.text);
+  assert.ok(!kept.text.includes('[4019'), '挑选文本仍带着喂料标签: ' + kept.text);
+});
+
+test('口令式互动句必须被剪掉，教学句不受影响', () => {
+  const fn = loadPicker();
+  const rows = fn('测试.mp4', [
+    { start: 4030000, end: 4036000, text: '你自己觉得好的同学你就给我打出一个字' },
+    { start: 4040000, end: 4052000, text: '气息的重点是横膈膜控制，吸到最底再慢慢给出去，注意肋骨不要塌' },
+  ], 'mid', [{ kw: '气息', w: 3, theme: '气息与腹式呼吸' }], [], {});
+  assert.equal(rows.length, 1, '互动口令句应被剪掉，实际: ' + JSON.stringify(rows.map((r) => r.text)));
+  assert.ok(rows[0].text.includes('横膈膜'), '留下的必须是教学句');
+  assert.equal(rows.interactCount, 1, '互动计数要如实反映剪掉的条数');
+});
