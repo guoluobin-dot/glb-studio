@@ -56,6 +56,11 @@ echo       Writing %OUT%
   --exclude "GLB-Studio-portable-*.zip" ^
   --exclude "GLB/GLB/resources/app.asar.bak*" ^
   --exclude "GLB/Hermes/upload/temp" ^
+  --exclude "GLB/Hermes/data/frames" ^
+  --exclude "GLB/Hermes/data/.tmp-*" ^
+  --exclude "*.log" ^
+  --exclude "*.db-wal" ^
+  --exclude "*.db-shm" ^
   -C "%BASE%" .
 if errorlevel 1 (
     echo [ERROR] Packing failed (code %errorlevel%).

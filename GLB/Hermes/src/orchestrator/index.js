@@ -162,6 +162,23 @@ function filterInteractionSegs(segs) {
   });
 }
 
+/**
+ * 幻觉/噪音句判定（2026-11-13）：音乐氛围段的 ASR 幻觉——纯拉丁（"S ONG 李AB..."）、
+ * 特殊 token（"<sil>"）、孤立字母句（"I。"）。字幕出口早就滤了，但记忆挑句的块拼装
+ * 还能把它们当填充收进来（真实稿实测 3 句，含 <sil>×8）。判据与字幕层同源：
+ * 无汉字即噪音；汉字≤1 且拉丁≥6 也是噪音；只剩标点/空白同样。
+ */
+function isJunkSentence(text) {
+  const t = String(text || '').replace(/[\s\u3000-\u303F\uFF00-\uFFEF\u2018-\u201D"'\\\-—·~…<>]/g, '');
+  if (!t) return true;
+  if (/^sil/i.test(t) && t.length <= 12) return true;
+  const cjk = (t.match(/[\u3400-\u4DBF\u4E00-\u9FFF\u3040-\u30FF]/g) || []).length;
+  const latin = (t.match(/[A-Za-z]/g) || []).length;
+  if (cjk === 0) return true;
+  if (cjk <= 1 && latin >= 6) return true;
+  return false;
+}
+
 function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts = {}) {
   const interactionClean = opts.interactionClean !== false;
   // 连麦/音乐保留：false 时把"纯闲聊/无教学价值"的句子也剔掉（连麦对话、场外闲聊）
@@ -203,11 +220,12 @@ function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts 
   const seen = [];
   const scored = [];
   const dropped = []; // 被剪掉的句子时间段（互动/水句/重复）——音乐空隙保留时必须排除，否则剪掉的内容又拼回来
-  let interact = 0, dup = 0;
+  let interact = 0, dup = 0, junk = 0;
   const emoScore = (t, sc) => (String(t).match(/[！!真的特别最]/g) || []).length + (sc >= 6 ? 1 : 0);
   for (const s of rawSegs) {
     const text = String(s.text || '').trim();
     if (!text) continue;
+    if (isJunkSentence(text)) { junk++; dropped.push([s.start, s.end]); continue; }
     if (isInteract(text)) { interact++; dropped.push([s.start, s.end]); continue; }
     const teach = TEACH.filter((k) => text.includes(k)).length;
     const emote = EMOTE.filter((k) => text.includes(k)).length;
