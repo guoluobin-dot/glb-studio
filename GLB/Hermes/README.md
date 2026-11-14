@@ -92,7 +92,7 @@ Hermes/
 │   ├── copywriting-presets.json  # 话术预设模板
 │   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
 ├── upload/  hits/  live/  temp/  query/
-├── scripts/run-tests.mjs         # 全量单测（345 个，不依赖任何在跑的服务）
+├── scripts/run-tests.mjs         # 全量单测（354 个，不依赖任何在跑的服务）
 └── docs/ARCHITECTURE.md
 ```
 
@@ -348,6 +348,26 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
 | POST | `/openings/mine` | 从素材里挖开头钩子候选 |
 | POST | `/pipeline/bridge-sync` | 记忆桥手动双向同步（每小时自动跑一次） |
 
+### 热词纠正的三条契约（2026-11-15）
+
+出片台底部那个「热词更正」小面板，看着简单，三条语义必须钉住：
+
+1. **一次扫描改完，不许串改。** `applyHotwords` 逐条 `split/join` 时，后一条规则
+   会改到前一条刚写进去的字：「这老师→祝老师」+「祝老师→朱老师」作用在
+   「这老师讲得好」上，行序不同会得到「祝老师」或「朱老师」两种文案，
+   而行序来自数据库（`getHotwords` 只按词长排序）。现在一次匹配只改一次。
+   同一份实现在桌面端还有两份编译期拷贝（`out/main/index.js`、`out/preload/index.js`），
+   三份必须逐字节一致 —— **改一处就要改三处**，否则界面逐句稿和成片字幕会分叉。
+2. **规则按归属生效。** `collection` 为空 = 通用，对所有 IP 生效；
+   「这老师」这类常用词存成通用会把别的老师的稿子一起改掉。
+   面板头部显示「通用（对所有 IP 生效）」时，就是在往全局写。
+3. **生效时机是下次读稿，不是立刻。** 规则在读逐句稿时替换，已缓存的稿子和
+   已渲染好的成片文件都不会自动变。`POST /memory/hotwords` 如实回
+   `appliesOn:"next-read"` 和通用作用域的 `hint`，界面必须照读，不许写成「立即生效」。
+
+`hotwords.hits` = 这条纠正被多少条**素材**真正用到过（同一场直播重出片只算一次，
+台账在 `hotword_hit_videos`）。长期 0 的就是死规则，可以删。
+
 ### 待确认
 
 | 方法 | 路径 | 说明 |
@@ -499,7 +519,7 @@ del data\hermes.db
 
 ```
 cd GLB\Hermes
-..\node\node.exe scripts\run-tests.mjs        # 全量单测 345 个，不需要任何服务在跑
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 354 个，不需要任何服务在跑
 ```
 
 ## 许可证
