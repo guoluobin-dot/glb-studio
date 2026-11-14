@@ -132,12 +132,45 @@ function httpGetJson(url, timeoutMs) {
 	});
 }
 
+/*
+ * 探测失败要分原因（2026-11-14）。
+ *
+ * 以前所有失败都写成一句 return false，等于把两件完全不同的事混成一件：
+ *   A. 服务真死了      —— 该拉起；
+ *   B. 本机连不上任何 socket —— 拉起只会多一个撞端口的僵尸。
+ * 今晚实测到的就是 B：本地代理软件把自身端口设成系统代理形成自环，
+ * TCP 连接表被顶到 3 万条，新建 socket 一律 WSAENOBUFS(10055)。守护于是
+ * 把活得好好的 Hermes 判成死的：杀掉、重拉、新实例 bind 失败退出、再杀……
+ * 用户看到的就是"反复弹框、状态灯一直红、关一个黑窗整个软件就没了"。
+ */
+function classifyProbeError(err) {
+	const blob = [
+		err && err.code,
+		err && err.errno,
+		err && err.message,
+		err && Array.isArray(err.errors) ? err.errors.join(' ') : '',
+	].join(' ');
+	if (/ENOBUFS|10055|-4078|缓冲区空间不足|队列已满|No buffer space|资源不足|EMFILE|Cannot allocate/i.test(blob)) return 'local-resource';
+	return 'down';
+}
+
+// 资源不足只在"由好变坏"那一次吼一嗓子，否则每 60s 刷一行
+let localResourceNoticed = false;
+function noteLocalResource(who) {
+	if (localResourceNoticed) return;
+	localResourceNoticed = true;
+	log('[守护] 本机网络连接资源不足（' + who + ' 探测建不出 socket，不是服务挂了）。'
+		+ '常见原因：本地代理软件把自身端口设成了系统代理并自环，把 TCP 连接表打满。'
+		+ '守护本轮不重启、不杀进程，等资源回来自动继续。');
+}
+function clearLocalResource() { localResourceNoticed = false; }
+
 async function probe() {
 	try {
 		await httpGetJson(HEALTH_URL, 4000);
-		return true;
-	} catch {
-		return false;
+		return { up: true, why: '' };
+	} catch (err) {
+		return { up: false, why: classifyProbeError(err) };
 	}
 }
 
@@ -145,7 +178,7 @@ async function probe() {
 async function waitHermesReady(maxMs) {
 	const deadline = Date.now() + maxMs;
 	for (;;) {
-		if (await probe()) return true;
+		if ((await probe()).up) return true;
 		if (Date.now() >= deadline) return false;
 		await new Promise((r) => setTimeout(r, 3000));
 	}
@@ -156,8 +189,8 @@ async function probeOllama() {
 	try {
 		const data = await httpGetJson(OLLAMA_TAGS_URL, 5000);
 		return { up: true, models: (data && data.models || []).length };
-	} catch {
-		return { up: false, models: 0 };
+	} catch (err) {
+		return { up: false, models: 0, why: classifyProbeError(err) };
 	}
 }
 
@@ -350,8 +383,14 @@ async function waitOllamaReady(maxMs) {
 }
 
 async function ensureOllama() {
-	const { up, models } = await probeOllama();
+	const { up, models, why } = await probeOllama();
+	// 同 Hermes：本机 socket 资源不足时不碰 Ollama，否则会把健康的进程杀掉重拉
+	if (!up && why === 'local-resource') {
+		noteLocalResource('Ollama');
+		return;
+	}
 	if (up) {
+		clearLocalResource();
 		// 端口活着但一个模型都没有 = 接管错了 Ollama（用了空的默认模型目录）。
 		// 这时"健康"的判断必须看模型数，不能只看 /api/tags 有没有回。
 		if (models === 0 && bundleModelsReady()) {
@@ -416,8 +455,14 @@ async function loop() {
 	for (;;) {
 		// Ollama 先看：短片段分析依赖它，缺了它队列只会一直失败退避
 		await ensureOllama();
-		if (await probe()) {
+		const health = await probe();
+		if (health.up) {
+			clearLocalResource();
 			if (fails > 0) log('[守护] Hermes 已恢复');
+			fails = 0;
+		} else if (health.why === 'local-resource') {
+			// 不计入重启阈值：资源恢复后下一轮自然探通，不需要抢先拉一个实例
+			noteLocalResource('Hermes');
 			fails = 0;
 		} else {
 			fails++;

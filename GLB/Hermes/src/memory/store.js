@@ -630,6 +630,21 @@ export class MemoryStore {
         hits INTEGER DEFAULT 0,
         created_at TEXT DEFAULT (datetime('now'))
       );
+
+     /*
+      * hotwords.hits 的去重台账（2026-11-14）。
+      *
+      * hits 这个列建了但从来没人写过，于是界面上一律显示 0，
+      * "长期 0 命中的规则是死规则"这条设计意图等于没实现。
+      * 现在出片时把真正改到过字的词记一笔：同一场直播重出片只算一次，
+      * 所以 hits 的语义是"有多少条素材用到过这条纠正"，不是读取次数。
+      */
+     CREATE TABLE IF NOT EXISTS hotword_hit_videos (
+       rule_id INTEGER NOT NULL,
+       video_key TEXT NOT NULL,
+       created_at TEXT DEFAULT (datetime('now')),
+       PRIMARY KEY (rule_id, video_key)
+     );
     `;
 
     /*
@@ -2466,6 +2481,28 @@ return stmt.run({
 
   deleteHotword(id) {
     return this.db.prepare('DELETE FROM hotwords WHERE id = ?').run(id).changes > 0;
+  }
+
+  /**
+   * 记一笔"这条热词纠正真的改到过字"，按素材去重。
+   *
+   * @param {string[]} words  实际命中的 from_word（applyHotwords 的 fired 集合）
+   * @param {string}   videoKey 素材路径或文件名（只用末段，避免同一素材因换盘符重复计数）
+   * @returns {number} 本次新增的计数条数
+   */
+  recordHotwordHits(words, videoKey) {
+    const key = String(videoKey || '').replace(/\\/g, '/').split('/').pop().trim();
+    if (!key || !Array.isArray(words) || !words.length) return 0;
+    const find = this.db.prepare('SELECT id FROM hotwords WHERE from_word = ?');
+    const ins = this.db.prepare('INSERT OR IGNORE INTO hotword_hit_videos (rule_id, video_key) VALUES (?, ?)');
+    const bump = this.db.prepare('UPDATE hotwords SET hits = hits + 1 WHERE id = ?');
+    let added = 0;
+    for (const w of new Set(words.map((x) => String(x)))) {
+      for (const row of find.all(w)) {
+        if (ins.run(row.id, key).changes > 0) { bump.run(row.id); added++; }
+      }
+    }
+    return added;
   }
 
   /**

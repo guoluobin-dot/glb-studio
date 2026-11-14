@@ -274,14 +274,28 @@ export class ContentGenerator {
         if (rules.length) {
           const before = asrResult?.transcript?.length ?? 0;
           const { applyHotwords } = await import('../analyzer/hotwords.js');
+          const fired = new Set();
           const transcript = (asrResult?.transcript || []).map((s) => ({
             ...s,
-            text: applyHotwords(String(s?.text || ''), rules)
+            text: applyHotwords(String(s?.text || ''), rules, fired)
           }));
           asrResult = { ...asrResult, transcript };
+          /*
+           * 命中计数（2026-11-14）：hotwords.hits 这列建了很久但一直没人写，
+           * 于是"长期 0 命中的死规则应该能被发现"这条设计等于没实现。
+           * 这里按素材去重记一笔：同一场直播重出片只算一次，
+           * 统计的是"多少条素材真正用到过这条纠正"，不是读取次数。
+           */
+          let hitRules = 0;
+          try {
+            if (fired.size) hitRules = this.store?.recordHotwordHits?.([...fired], videoPath) ?? 0;
+          } catch (err) {
+            console.warn(`[ContentGenerator] 热词命中计数失败（不影响出片）: ${err.message}`);
+          }
           console.log(
             `[ContentGenerator] 热词已套用(${collection || '通用'})：${rules.length} 条规则`
-            + ` / ${before} 句`
+            + ` / ${before} 句 / 本次真正改到 ${fired.size} 个词`
+            + (hitRules ? `，新增命中记录 ${hitRules} 条` : '')
           );
         }
       } catch (err) {

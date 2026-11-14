@@ -42,7 +42,12 @@
  * @param {Array<{from:string,to:string}>} hotwords
  * @returns {string}
  */
-export function applyHotwords(text, hotwords) {
+/** 正则元字符转义：热词里出现括号/点/加号是常态（课程名、术语） */
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function applyHotwords(text, hotwords, fired) {
   if (!text) return text ?? '';
   const rules = (hotwords || [])
     .filter((h) => h && typeof h.from === 'string' && typeof h.to === 'string')
@@ -52,10 +57,30 @@ export function applyHotwords(text, hotwords) {
     .filter((h) => h.from.length > 0 && h.from !== h.to)
     // 长的先替，避免短规则吃掉长规则的前缀
     .sort((a, b) => b.from.length - a.from.length);
+  if (!rules.length) return String(text);
 
-  let out = String(text);
-  for (const r of rules) out = out.split(r.from).join(r.to);
-  return out;
+  /*
+   * 一次扫描同时替换（2026-11-14）。
+   *
+   * 以前是逐条 split/join，于是后一条规则会改到前一条刚写进去的字：
+   *   「这老师→祝老师」+「祝老师→朱老师」同时存在时，
+   *   「这老师讲得好」按行序可能直接变成「朱老师讲得好」。
+   * 而"行序"来自数据库返回顺序（getHotwords 只按长度排，同长不分先后），
+   * 所以同一份稿子两次出片文案可能不一样 —— 静默改错，还不可复现。
+   * 现在每条原文只被匹配一次，替换产物不再参与后续匹配，
+   * alternation 按长度降序拼，最长优先的老语义保持不变。
+   *
+   * fired（可选 Set）收集真正改到过字的词，供命中统计用。
+   */
+  const byFrom = new Map();
+  for (const r of rules) if (!byFrom.has(r.from)) byFrom.set(r.from, r.to);
+  const re = new RegExp([...byFrom.keys()].map(escapeRe).join('|'), 'g');
+  return String(text).replace(re, (m) => {
+    const to = byFrom.get(m);
+    if (to === undefined) return m;
+    if (fired instanceof Set) fired.add(m);
+    return to;
+  });
 }
 
 /**
