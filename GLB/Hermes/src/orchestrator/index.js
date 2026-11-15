@@ -2160,7 +2160,31 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
         const videoKey = basename(videoPath);
         const stored = this.store.listHotwordSuggestions({ videoKey });
         if (stored.length && String(req.query?.refresh || '') !== '1') {
-          return res.json({ ok: true, videoKey, scanned: false, suggestions: stored });
+          /*
+           * 命中台账时如实说明"这一轮没重扫"（2026-11-15）。
+           *
+           * 桌面端把体检做成了"点开面板就看"，如果每次展开都重扫，
+           * 等于用户只是想瞄一眼，却在背后重新算了一遍并可能自动写进新规则 ——
+           * 副作用藏进了一个只读动作里。所以这里带上上次扫描时间和归属，
+           * 界面上要写"上次体检：几分钟前"，想重算就明确点「重扫」。
+           */
+          const last = stored.reduce((a, b) => ((a && a.updatedAt >= b.updatedAt) ? a : b), stored[0]);
+          /*
+           * sqlite 的 datetime('now') 给的是 UTC 裸串（"2026-11-15 11:39:19"），
+           * 前端 Date.parse 会当本地时间读 —— 差 8 小时，界面就会说
+           * "上次体检：8 小时前"。这里补成带 Z 的 ISO，谁解析都对。
+           */
+          const toIso = (v) => (v ? String(v).replace(' ', 'T') + 'Z' : null);
+          return res.json({
+            ok: true,
+            videoKey,
+            scanned: false,
+            collection: stored.find((x) => x.collection)?.collection ?? null,
+            lastScannedAt: toIso(last && last.updatedAt),
+            pendingCount: stored.filter((x) => x.status === 'pending').length,
+            suggestions: stored,
+            note: '这一轮没重扫，用的是上次体检的台账。要看最新结果请点「重扫」。',
+          });
         }
         const r = this._scanHotwordSuggestions(videoPath);
         if (r.error) return res.status(400).json({ error: r.error });
