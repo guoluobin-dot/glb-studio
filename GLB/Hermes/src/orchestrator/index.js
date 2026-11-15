@@ -4685,6 +4685,8 @@ favorites: perf.favorites ?? null
     const fallbackTitles = groups.map((g) => ruleBasedClipTitle(g.text));
     try {
       let sampleTitles = [];
+      let hookSamples = [];
+      let lessons = [];
       // 风格约束从记忆里量出来，不拍脑袋写死。
       // 这位老师已学爆款标题中位 19 字（14~28），而老提示词要求"12字内"，
       // 两个要求互相矛盾，模型只能顾头不顾尾，起出来的东西既不像记忆也不像标题。
@@ -4702,22 +4704,51 @@ favorites: perf.favorites ?? null
           lo = Math.max(8, Math.round(med * 0.7));
           hi = Math.max(lo + 4, Math.round(med * 1.3));
         }
+        /*
+         * 爆款语感在钩子里，不在标题里。
+         *
+         * 2026-11-15 老板第二次反馈"标题完全没按爆款记忆风格"，查下来才明白：
+         * 起名只喂了 hit_videos.title（"天路歌曲技巧讲解：如何唱出高音与音色"这种
+         * 课程目录式说明文），模型照着它写，出来的自然还是说明文。
+         * 而记忆里真正学的是 copywriting_patterns 那批高 effectiveness 开场钩子
+         * （"大家只需要记住这四步你唱歌就如鱼得水"、"坚持练习一周改善大白嗓"），
+         * store.getCollectionHooks() 早就有这个方法，memory-brief 和 live-analyzer
+         * 都在用，只有起名这一步没接 —— 接上才是"按记忆起标题"。
+         */
+        hookSamples = (this.store.getCollectionHooks?.(active, 8) || [])
+          .map((h) => String(h?.text || '').replace(/\s+/g, '').slice(0, 26))
+          .filter((t) => t.length >= 6);
+        // 老板审片时明确说过的话，当硬约束用（"开头别用欢迎语，直接进正题"就在里面）
+        lessons = (this.store.getReviewLessons?.(active) || [])
+          .slice(-5)
+          .map((l) => String(l?.text || '').replace(/\s+/g, ' ').slice(0, 70))
+          .filter(Boolean);
       } catch { /* 样例拿不到就空着，仅按内容起名 */ }
       const items = groups.map((g, i) => ({
         id: i,
         theme: (Array.isArray(g.hitThemes) ? g.hitThemes : []).slice(0, 2).join('、'),
         text: String(g.text || '').slice(0, 120),
       }));
-      const cacheKey = String(videoName || '') + '|' + groups.map((g) => g.startSec).join(',') + '|' + items.map((o) => o.text.length).join(',');
+      // 风格指纹进缓存键：老板新学了几条爆款/新提了审片要求，旧缓存就该失效重起
+      const cacheKey = String(videoName || '') + '|' + groups.map((g) => g.startSec).join(',') + '|' + items.map((o) => o.text.length).join(',')
+        + '|s' + sampleTitles.length + hookSamples.length + lessons.length + lo + hi;
       this._memTitleCache = this._memTitleCache || new Map();
       const hit = this._memTitleCache.get(cacheKey);
       if (hit) return groups.map((g, i) => (hit[i] ? { ...groups[i], title: hit[i] } : groups[i]));
-      const sys = '你是短视频标题师傅。只输出JSON数组，不要解释：[{"id":数字,"title":"标题"}]。'
-        + `要求：${lo}-${hi}字口语短句，带钩子（悬念/数字/痛点/指令式），照参考标题的句式写，不带句号书名号；`
-        + '八条之间必须互不相同；不许照抄切片原文的开头；要说清这段在讲什么（唱法/歌曲/问题）。';
+      const sys = '你是短视频爆款标题师傅。只输出JSON数组，不要解释：[{"id":数字,"title":"标题"}]。'
+        + `要求：${lo}-${hi}字；一条标题只抓这段最硬的那一个点；`
+        + '语气照【爆款开场钩子】学：开口就给一个看下去的理由（数字承诺 / 悬念提问 / 戳痛点 / 指令式），'
+        + '不要写成"XX教学：XX与XX"这种课程目录式说明文；'
+        + '不许照抄切片原文开头；不许用"同学们好/欢迎/来大家"这类直播间起手；不带句号书名号emoji；'
+        + '八条之间必须互不相同；要能看出这段具体在讲什么（唱法/歌曲/问题）。';
       const out = await this.ollama.generate(sys,
-        (sampleTitles.length ? `参考这位老师已学爆款的标题风格（长度和句式都照它来）：\n${sampleTitles.map((t, i) => (i + 1) + '. ' + t).join('\n')}\n\n` : '') +
-        '切片内容（id | 主题 | 原文）：\n' + items.map((o) => `${o.id} | ${o.theme || '未分类'} | ${o.text}`).join('\n') + '\n给每个 id 起一个新标题。', {
+        [
+          sampleTitles.length ? '【这位老师已学爆款的标题（长度照它，句式别照抄成说明文）】\n' + sampleTitles.map((t, i) => (i + 1) + '. ' + t).join('\n') : '',
+          hookSamples.length ? '【这位老师爆款视频的开场钩子（学它的语气和钩子类型，不要抄字）】\n' + hookSamples.map((t, i) => (i + 1) + '. ' + t).join('\n') : '',
+          lessons.length ? '【老板审片时提过的要求，必须遵守】\n' + lessons.map((t) => '- ' + t).join('\n') : '',
+          '切片内容（id | 主题 | 原文）：\n' + items.map((o) => `${o.id} | ${o.theme || '未分类'} | ${o.text}`).join('\n'),
+          '给每个 id 起一个新标题。',
+        ].filter(Boolean).join('\n\n'), {
         // GPU 常满时 Ollama 推理很慢，90s 经常 abort（日志里"LLM起名失败"）。放宽到 5 分钟；真超时还有规则起名兜底
         parseJson: true, temperature: 0.6, maxTokens: 1024, timeout: 300000,
         keepAlive: '10m',
