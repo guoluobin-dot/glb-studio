@@ -1054,7 +1054,17 @@ export class Orchestrator {
       try {
         const j = JSON.parse(readFileSync(asrPath, 'utf8'));
         const segs = Array.isArray(j?.segments) ? j.segments : (Array.isArray(j) ? j : []);
-        if (segs.length) return { source: 'asr-file', sentences: segs.map((s) => ({ text: String(s.text || s.word || '') })) };
+        if (segs.length) {
+          return {
+            source: 'asr-file',
+            // 时间也带出来：给老工程重起标题时，要按工程自己的区间（含 cuts）回捞原文句子
+            sentences: segs.map((s) => ({
+              text: String(s.text || s.word || ''),
+              startSec: Number(s.startSec ?? (Number(s.start_ms ?? s.start ?? 0) / 1000)) || 0,
+              endSec: Number(s.endSec ?? (Number(s.end_ms ?? s.end ?? 0) / 1000)) || 0,
+            })),
+          };
+        }
       } catch { /* 半截文件，落到下一级 */ }
     }
     try {
@@ -1069,14 +1079,25 @@ export class Orchestrator {
           try {
             const segs = JSON.parse(row.segments);
             if (Array.isArray(segs) && segs.length) {
-              return { source: 'clean-cache', sentences: segs.map((s) => ({ text: String(s.text || '') })) };
+              return {
+                source: 'clean-cache',
+                sentences: segs.map((s) => ({
+                  text: String(s.text || ''),
+                  startSec: Number(s.startSec ?? (Number(s.start ?? s.start_ms ?? 0) / 1000)) || 0,
+                  endSec: Number(s.endSec ?? (Number(s.end ?? s.end_ms ?? 0) / 1000)) || 0,
+                })),
+              };
             }
           } catch { /* 这条烂了试下一条 */ }
         }
       }
     } catch { /* 表没建/库忙 */ }
     const briefs = (this.store.getLiveSegmentsByVideo?.(vid) || [])
-      .map((s) => ({ text: String(s.transcript_summary || '') }))
+      .map((s) => ({
+        text: String(s.transcript_summary || ''),
+        startSec: Number(s.start_ms ?? 0) / 1000,
+        endSec: Number(s.end_ms ?? 0) / 1000,
+      }))
       .filter((x) => x.text);
     if (!briefs.length) return { error: '这条素材还没有逐句稿，请先跑一次转写/分析' };
     return { source: 'live-summary', sentences: briefs };
@@ -1885,6 +1906,147 @@ this.app.post('/pipeline/set-selection', this.requireWriteAuth, async (req, res)
         res.json({ ok: true, ...result });
       } catch (err) {
         res.status(500).json({ error: err.message });
+      }
+    });
+
+    /*
+     * 给已有工程按爆款记忆重起标题（2026-11-15）。
+     *
+     * 为什么必须有：起名逻辑修好之后，老工程 selected_segments 里存的还是
+     * 当时那批"逐句稿开头截断"，项目库和再审一遍都还是那个样子；
+     * 没有这个入口就只能把整条片子重新挑一遍（还要重跑 GPU）。
+     * 这里只回捞原文句子、只改 title 字段，时间轴和 cuts 一个字都不碰。
+     */
+    this.app.post('/projects/:id/retitle', this.requireWriteAuth, async (req, res) => {
+      try {
+        const id = Number(req.params.id);
+        if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ error: 'id 不合法' });
+        const project = this.store.db.prepare('SELECT * FROM clip_projects WHERE id = ?').get(id);
+        if (!project) return res.status(404).json({ error: '工程不存在' });
+        let segs = project.selected_segments;
+        if (typeof segs === 'string') { try { segs = JSON.parse(segs); } catch { segs = null; } }
+        if (!Array.isArray(segs) || !segs.length) return res.status(400).json({ error: '这个工程没有选中片段' });
+        const lv = this.store.getLiveVideoById?.(project.live_video_id);
+        const vpath = String(lv?.video_path || '').replace(/\\/g, '/');
+        const read = this._scanSentences(vpath);
+        if (read.error) return res.status(400).json({ error: '读不到这场的逐句稿，无法起名：' + read.error });
+        const groups = segs.map((s) => {
+          const a = Number(s.startMs ?? 0), b = Number(s.endMs ?? 0);
+          // 有 cuts 就只取保留区间里的句子 —— 用整段原文起标题，
+          // 会把用户已经删掉的话写进标题里。
+          const keep = Array.isArray(s.cuts) && s.cuts.length ? s.cuts : [{ st: a, en: b }];
+          const text = read.sentences
+            .filter((x) => keep.some((k) => x.endSec * 1000 > k.st && x.startSec * 1000 < k.en))
+            .map((x) => String(x.text || '')).join(' ');
+          return { text: text.slice(0, 400), startSec: a / 1000, hitThemes: s.themeName ? [s.themeName] : [] };
+        });
+        const named = await this.renameMemoryPicksWithLlm(groups, basename(vpath));
+        const before = segs.map((s) => String(s.title || ''));
+        const updated = segs.map((s, i) => {
+          const t = String(named[i]?.title || '').trim();
+          return t ? { ...s, title: t } : s;
+        });
+        this.store.db
+          .prepare('UPDATE clip_projects SET selected_segments = ?, updated_at = ? WHERE id = ?')
+          .run(JSON.stringify(updated), new Date().toISOString(), id);
+        const changed = updated.filter((s, i) => s.title && s.title !== before[i]).length;
+        console.log(`[Retitle] 工程 #${id}：${changed}/${updated.length} 条标题已按爆款记忆重起`);
+        return res.json({
+          ok: true, projectId: id, changed, total: updated.length,
+          before, titles: updated.map((s) => s.title),
+          appliesOn: 'next-read',
+          hint: '标题已更新到工程记录；已经渲染好的成片文件不会自动变，重新出片才会用新标题。',
+        });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
+      }
+    });
+
+    /*
+     * 删除一个粗剪工程（2026-11-15 补，以前根本没有这个接口）。
+     *
+     * 默认只删记录、不动磁盘：成片是老板的作品，删文件必须显式说要删。
+     * 审片意见（review_feedback / review_edits）是喂 IP 记忆的学习样本，
+     * 删掉等于抹掉她教过的东西 —— 所以有学习记录时默认拒绝，
+     * 要连学习记录一起删必须带 cascade=1，并且响应里如实说删了几条。
+     */
+    this.app.delete('/projects/:id', this.requireWriteAuth, (req, res) => {
+      try {
+        const id = Number(req.params.id);
+        if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ error: 'id 不合法' });
+        const p = this.store.db.prepare('SELECT id, project_name, output_path FROM clip_projects WHERE id = ?').get(id);
+        if (!p) return res.status(404).json({ error: '工程不存在' });
+        /*
+         * 必须显式 confirm=1 才真删（2026-11-15，我自己刚踩过）。
+         *
+         * 这个接口写完不到十分钟就被我自己的验证脚本用掉了：本想验证
+         * "有学习记录时拒绝删除"的护栏，结果挑中的 #144 恰好一条学习记录都没有，
+         * 护栏没拦住，工程记录被真删了。教训是：只靠"有没有学习记录"这种
+         * 间接条件保护不了删除，必须让调用方明确表达意图。
+         * 默认改成只回预览，什么都不动。
+         */
+        if (String(req.query.confirm || '') !== '1') {
+          const peek = (t) => {
+            try { return this.store.db.prepare(`SELECT COUNT(*) AS c FROM ${t} WHERE clip_project_id = ?`).get(id).c; } catch { return 0; }
+          };
+          return res.json({
+            ok: false,
+            preview: true,
+            wouldRemove: {
+              projectId: id,
+              projectName: p.project_name,
+              clipOutputs: peek('clip_outputs'),
+              reviewFeedback: peek('review_feedback'),
+              reviewEdits: peek('review_edits'),
+              outputDir: p.output_path || null,
+            },
+            error: '没带 confirm=1，这次什么都没删。确认要删请带 ?confirm=1（要连文件一起删再加 &files=1）。',
+          });
+        }
+        const count = (t) => {
+          try { return this.store.db.prepare(`SELECT COUNT(*) AS c FROM ${t} WHERE clip_project_id = ?`).get(id).c; } catch { return 0; }
+        };
+        const learning = count('review_feedback') + count('review_edits');
+        const cascade = String(req.query.cascade || '') === '1';
+        const withFiles = String(req.query.files || '') === '1';
+        if (learning && !cascade) {
+          return res.status(409).json({
+            error: `工程 #${id} 带着 ${learning} 条审片学习记录，删了会一起消失。确认要删就带 ?cascade=1。`,
+            learning,
+          });
+        }
+        const removedFiles = [];
+        if (withFiles) {
+          const outRoot = String(this.config.output?.dir || this.config.output?.finishedDir || '').replace(/\\/g, '/');
+          const dirs = [String(p.output_path || '').replace(/\\/g, '/'), `E:/GLB-Studio-绿色全家桶-16GB/GLB/output/draft/project_${id}`];
+          for (const d of dirs) {
+            if (!d || !existsSync(d)) continue;
+            if (outRoot && !d.startsWith(outRoot.replace(/\/$/, '')) && !d.includes('/output/')) {
+              return res.status(400).json({ error: '拒绝删除输出目录之外的路径：' + d });
+            }
+            try { rmSync(d, { recursive: true, force: true }); removedFiles.push(d); } catch (err) {
+              return res.status(500).json({ error: '删文件失败（记录未动）：' + err.message });
+            }
+          }
+        }
+        const tx = this.store.db.transaction(() => {
+          this.store.db.prepare('DELETE FROM clip_outputs WHERE clip_project_id = ?').run(id);
+          if (cascade) {
+            for (const t of ['review_feedback', 'review_edits']) {
+              try { this.store.db.prepare(`DELETE FROM ${t} WHERE clip_project_id = ?`).run(id); } catch { /* 老库没这列 */ }
+            }
+          }
+          this.store.db.prepare('DELETE FROM clip_projects WHERE id = ?').run(id);
+        });
+        tx();
+        console.log(`[Orchestrator] 删除工程 #${id}（${p.project_name}）：学习记录 ${cascade ? learning : 0} 条，文件 ${removedFiles.length} 个目录`);
+        return res.json({
+          ok: true, deleted: id, learningRemoved: cascade ? learning : 0,
+          filesRemoved: removedFiles,
+          note: withFiles ? '记录与文件已删' : '只删记录，磁盘文件仍在（要一起删加 ?files=1）',
+        });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
       }
     });
 

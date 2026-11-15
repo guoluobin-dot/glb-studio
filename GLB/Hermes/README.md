@@ -92,7 +92,7 @@ Hermes/
 │   ├── copywriting-presets.json  # 话术预设模板
 │   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
 ├── upload/  hits/  live/  temp/  query/
-├── scripts/run-tests.mjs         # 全量单测（372 个，不依赖任何在跑的服务）
+├── scripts/run-tests.mjs         # 全量单测（375 个，不依赖任何在跑的服务）
 └── docs/ARCHITECTURE.md
 ```
 
@@ -349,6 +349,8 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
 | GET | `/memory/edit-archives` * / POST `/memory/edit-records` | 你的剪辑改动回流成学习样本 |
 | POST | `/openings/mine` | 从素材里挖开头钩子候选 |
 | POST | `/pipeline/bridge-sync` | 记忆桥手动双向同步（每小时自动跑一次） |
+| POST | `/projects/:id/retitle` | 给已有工程按爆款记忆重起标题（只改 title，时间轴/cuts 不碰） |
+| DELETE | `/projects/:id` | 删工程。**必须带 `?confirm=1`**，否则只回预览；`&files=1` 才删文件；带审片学习记录时要 `&cascade=1` |
 
 ### 热词纠正的三条契约（2026-11-15）
 
@@ -598,7 +600,7 @@ del data\hermes.db
 
 ```
 cd GLB\Hermes
-..\node\node.exe scripts\run-tests.mjs        # 全量单测 372 个，不需要任何服务在跑
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 375 个，不需要任何服务在跑
 ```
 
 ## 许可证
