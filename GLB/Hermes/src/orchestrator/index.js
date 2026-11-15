@@ -1025,7 +1025,7 @@ export class Orchestrator {
    * 里面的 byId/byIndex 双键映射、superseded 段回捞、cuts 夹紧都是出片共用逻辑，
    * 不是打回专属，因此不删。
    */
-  _segmentsByIndex(liveVideoId, segmentIds, cutsByIndex) {
+  _segmentsByIndex(liveVideoId, segmentIds, cutsByIndex, warnings = []) {
     const all = this.store.getLiveSegmentsByVideo(Number(liveVideoId)) || [];
     // id 和 segment_index 都建表，两者都能查到。
     //
@@ -1039,14 +1039,32 @@ export class Orchestrator {
       if (s.id !== undefined && s.id !== null) byId.set(Number(s.id), s);
       if (s.segment_index !== undefined && s.segment_index !== null) byIndex.set(Number(s.segment_index), s);
     }
-// 工程里记的段可能已被后续重分析标成 superseded，
+    // 工程里记的段可能已被后续重分析标成 superseded，
     // 但源视频与起止时间没变，按 id 回捞一次，只补 draft 里没有的。
     const known = new Set(byId.keys());
     const wanted = (segmentIds || []).map(Number).filter((n) => Number.isFinite(n));
     const absent = wanted.filter((n) => !known.has(n));
     if (absent.length) {
-      for (const s of (this.store.getLiveSegmentsByIds?.(absent) || [])) {
-        if (s && s.id !== undefined && s.id !== null) byId.set(Number(s.id), s);
+      for (const s of this.store.getLiveSegmentsByIds?.(absent) || []) {
+        if (!s || s.id === undefined || s.id === null) continue;
+        /*
+         * 回捞必须限定在同一场直播内（2026-11-15 实机出片时撞出来的）。
+         *
+         * getLiveSegmentsByIds 是全局按 id 查的，而 live_segments.id 全局自增：
+         * 这场直播里没有 id=105 的段（用户传的是 segment_index），旧写法却从
+         * 另一场直播（live_video_id=66）捞回一条 id=105 顶上，
+         * 于是"我要 4878~4890 那 12 秒"变成"给你另一场的 6120~6210 共 90 秒"，
+         * 主题也换成那场的"待分类"。更糟的是 cuts 按 segment_index 匹配，
+         * 那条外来行的 index 是 68，逐句删除就静默失效 —— 用户删掉的句子
+         * 原样留在成片里，而且全程没有任何报错。
+         */
+        if (Number(s.live_video_id) !== Number(liveVideoId)) {
+          const msg = 'segmentIds 里的 ' + s.id + ' 属于另一场素材（live_video_id=' + s.live_video_id + '），已忽略不用';
+          warnings.push(msg);
+          console.warn('[Orchestrator] ' + msg);
+          continue;
+        }
+        byId.set(Number(s.id), s);
       }
     }
     const cutsMap = new Map();
@@ -1055,13 +1073,20 @@ export class Orchestrator {
         cutsMap.set(Number(item.index), item.cuts);
       }
     }
+    const usedCutKeys = new Set();
     const out = [];
     for (const idx of segmentIds) {
       const key = Number(idx);
       const s = byId.get(key) || byIndex.get(key);
-      if (!s) continue;
+      if (!s) {
+        const msg = '分段 ' + key + ' 在这场素材里找不到（既不是 id 也不是 segment_index），已跳过';
+        warnings.push(msg);
+        console.warn('[Orchestrator] ' + msg);
+        continue;
+      }
       const seg = { ...s, startMs: Number(s.start_ms ?? 0), endMs: Number(s.end_ms ?? 0) };
       const cuts = cutsMap.get(Number(s.segment_index)) || cutsMap.get(key);
+      if (cuts) usedCutKeys.add(cutsMap.has(Number(s.segment_index)) ? Number(s.segment_index) : key);
       if (Array.isArray(cuts) && cuts.length) {
         // 夹紧到段边界并丢弃过短碎片,否则 ffmpeg 会切出黑帧
         const clean = cuts
@@ -1072,8 +1097,24 @@ export class Orchestrator {
           .filter((c) => Number.isFinite(c.st) && Number.isFinite(c.en) && c.en - c.st >= 200)
           .sort((a, b) => a.st - b.st);
         if (clean.length) seg.cuts = clean;
+        else {
+          const msg = '分段 ' + key + ' 的逐句删除全被夹到段边界外，等于没删（段 ' + seg.startMs + '~' + seg.endMs + '）';
+          warnings.push(msg);
+          console.warn('[Orchestrator] ' + msg);
+        }
       }
       out.push(seg);
+    }
+    /*
+     * cutsByIndex 传上来却没被任何段用上的键，必须吼出来。
+     * 静默丢掉用户的逐句删除是这个功能最难查的一类故障：片子出来了、时长也对，
+     * 只是删过的句子还在里面。
+     */
+    for (const k of cutsMap.keys()) {
+      if (usedCutKeys.has(k)) continue;
+      const msg = 'cutsByIndex 的键 ' + k + ' 没有匹配上任何选中分段，这些删除不会生效';
+      warnings.push(msg);
+      console.warn('[Orchestrator] ' + msg);
     }
     return out;
   }
@@ -1574,7 +1615,8 @@ export class Orchestrator {
         // 第一步就挂掉,set-selection 根本没机会执行。
         // 用户挑的片段应当优先于模型的自动判断。
         if (Array.isArray(segmentIds) && segmentIds.length > 0) {
-          const picked = this._segmentsByIndex(liveVideoId, segmentIds, cutsByIndex);
+          const pickWarnings = [];
+          const picked = this._segmentsByIndex(liveVideoId, segmentIds, cutsByIndex, pickWarnings);
           if (picked.length === 0) {
             return res.status(400).json({ error: '勾选的分段 id 一个都没匹配上' });
           }
@@ -1608,6 +1650,8 @@ export class Orchestrator {
             clipped: true,
             usedUserSelection: true,
             viralOpening: built.viralOpening ?? null,
+            // 用户的勾选/删除有没有被静默丢掉，界面必须能看见
+            ...(pickWarnings.length ? { warnings: pickWarnings } : {}),
             ...clipResult
           });
         }
@@ -1655,7 +1699,8 @@ this.app.post('/pipeline/set-selection', this.requireWriteAuth, async (req, res)
         // 归一化(startMs/endMs + cuts)统一走 _segmentsByIndex,
         // 与 /pipeline/clip 的预选路径共用同一套规则。
         // 两边各写一份时已经出过 bug:界面勾了区间,成片按整段出。
-        const normalized = this._segmentsByIndex(project.live_video_id, segmentIds, req.body.cutsByIndex);
+        const selWarnings = [];
+        const normalized = this._segmentsByIndex(project.live_video_id, segmentIds, req.body.cutsByIndex, selWarnings);
         if (normalized.length === 0) return res.status(400).json({ error: '勾选的分段 id 一个都没匹配上' });
 
         let appliedCuts = 0;
@@ -1676,7 +1721,13 @@ this.app.post('/pipeline/set-selection', this.requireWriteAuth, async (req, res)
             .prepare('UPDATE clip_projects SET selected_segments = ?, updated_at = ? WHERE id = ?')
             .run(JSON.stringify(normalized), new Date().toISOString(), Number(projectId));
         }
-        res.json({ ok: true, applied: normalized.length, requested: segmentIds.length });
+        res.json({
+          ok: true,
+          applied: normalized.length,
+          requested: segmentIds.length,
+          cutsApplied: appliedCuts,
+          ...(selWarnings.length ? { warnings: selWarnings } : {}),
+        });
       } catch (err) {
         res.status(500).json({ error: err.message });
       }

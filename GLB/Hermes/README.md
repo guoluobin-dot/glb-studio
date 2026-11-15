@@ -92,7 +92,7 @@ Hermes/
 │   ├── copywriting-presets.json  # 话术预设模板
 │   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
 ├── upload/  hits/  live/  temp/  query/
-├── scripts/run-tests.mjs         # 全量单测（354 个，不依赖任何在跑的服务）
+├── scripts/run-tests.mjs         # 全量单测（360 个，不依赖任何在跑的服务）
 └── docs/ARCHITECTURE.md
 ```
 
@@ -365,8 +365,29 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
    已渲染好的成片文件都不会自动变。`POST /memory/hotwords` 如实回
    `appliesOn:"next-read"` 和通用作用域的 `hint`，界面必须照读，不许写成「立即生效」。
 
+4. **改过字的句子会退回整句字幕。** 纠正改的是整句 `text`，`words[]` 里的字还是错的；
+   而字幕从 2026-11-13 起按词成行，于是「这老师→祝老师」明明生效了，srt 里照样打出
+   「这老师」（2026-11-15 实机出片实测到）。词槽与整句字数对不上（ASR 词表不含标点），
+   新字没法准确回填，所以 generator 对被改过的句子一律丢掉词级时间：
+   宁可少一层逐词对齐，也不把用户明确要纠正的错字再烧回画面。没改到的句子照常逐词。
+
 `hotwords.hits` = 这条纠正被多少条**素材**真正用到过（同一场直播重出片只算一次，
 台账在 `hotword_hit_videos`）。长期 0 的就是死规则，可以删。
+
+### 勾选分段的解析规则（2026-11-15 加固）
+
+`POST /pipeline/clip`（用户勾选路径）与 `POST /pipeline/set-selection` 共用
+`_segmentsByIndex`，它同时支持 `live_segments.id` 和 `segment_index` 两种键。
+这里踩过一个很危险的坑：被后续重分析标成 `superseded` 的段要按 id 回捞，
+而回捞走的是**全局按 id** 查询 —— `live_segments.id` 全局自增，
+另一场直播可能恰好有一条同 id 的行。实测就是这条外来行顶掉了用户真正要的段，
+结果「要 4878~4890 那 12 秒」变成「另一场的 6120~6210 共 90 秒」，
+主题也换成那场的；而 `cutsByIndex` 按 `segment_index` 匹配，外来的 index 对不上，
+用户的逐句删除被静默丢掉，全程零报错。
+
+现在的规则：回捞一律限定 `live_video_id` 相同，跨顶的行直接忽略；
+两个接口都会把这类问题放进响应的 `warnings` 数组（`set-selection` 另回 `cutsApplied`），
+界面应当如实显示，而不是让用户以为"删了"。
 
 ### 待确认
 
@@ -519,7 +540,7 @@ del data\hermes.db
 
 ```
 cd GLB\Hermes
-..\node\node.exe scripts\run-tests.mjs        # 全量单测 354 个，不需要任何服务在跑
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 360 个，不需要任何服务在跑
 ```
 
 ## 许可证

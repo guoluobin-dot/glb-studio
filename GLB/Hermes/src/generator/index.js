@@ -275,10 +275,22 @@ export class ContentGenerator {
           const before = asrResult?.transcript?.length ?? 0;
           const { applyHotwords } = await import('../analyzer/hotwords.js');
           const fired = new Set();
-          const transcript = (asrResult?.transcript || []).map((s) => ({
-            ...s,
-            text: applyHotwords(String(s?.text || ''), rules, fired)
-          }));
+          /*
+           * 纠正改的是整句 text，词级时间戳里的字还是错的。
+           * 而字幕是按词成行的（2026-11-13 起），于是「这老师→祝老师」生效后，
+           * srt 里照样打出「这老师」—— 2026-11-15 实机出片实测到。
+           * 词槽和整句字数对不上（ASR 的词表不含标点）时没法把新字准确回填，
+           * 所以改过的句子一律丢掉词级时间，退回整句字幕：
+           * 宁可少一层逐词对齐，也不把用户明确要纠正的错字再烧回画面。
+           */
+          const transcript = (asrResult?.transcript || []).map((s) => {
+            const raw = String(s?.text || '');
+            const fixed = applyHotwords(raw, rules, fired);
+            if (fixed === raw) return s;
+            const out = { ...s, text: fixed };
+            if (Array.isArray(out.words) && out.words.length) out.words = undefined;
+            return out;
+          });
           asrResult = { ...asrResult, transcript };
           /*
            * 命中计数（2026-11-14）：hotwords.hits 这列建了很久但一直没人写，

@@ -30,7 +30,7 @@ test('出片时必须按这条素材自己的归属套用热词', () => {
 });
 
 test('热词要在读逐句稿之后、生成字幕之前套上', () => {
-  const applyAt = gen.indexOf('applyHotwords(String(s?.text');
+  const applyAt = gen.indexOf('applyHotwords(raw, rules, fired)');
   const asrAt = gen.indexOf('getTranscript(videoPath)');
   const srtAt = gen.indexOf('_generateJoinedSubtitle(');
   assert.ok(asrAt >= 0, '找得到读稿点');
@@ -54,7 +54,7 @@ test('不能污染原始 transcript 对象', () => {
    * 同一进程内后续再读会拿到已被改过的文本，规则叠加后不可逆。
    * 这里用 {...s, text} 造新对象，不动原数组。
    */
-  assert.match(gen, /\.\.\.s,\s*\n?\s*text: applyHotwords/);
+  assert.match(gen, /\{\s*\.\.\.s,\s*text: fixed\s*\}/);
   assert.doesNotMatch(gen, /\bs\.text\s*=\s*applyHotwords/);
 });
 
@@ -67,5 +67,22 @@ test('ASRHelper 的全局词表不认识按 IP 归档的热词（这正是要补
 
 test('时间戳一个字都不能动', () => {
   // 套用只改 text，展开运算符 {...s} 保留了 start/end
-  assert.match(gen, /transcript = \(asrResult\?\.transcript \|\| \[\]\)\.map\(\(s\) => \(\{\s*\n?\s*\.\.\.s,/);
+  assert.match(gen, /transcript = \(asrResult\?\.transcript \|\| \[\]\)\.map\(\(s\) => \{/);
+  assert.match(gen, /const out = \{ \.\.\.s, text: fixed \};/, '新对象必须靠展开保留 start/end，不许重算时间');
+  assert.doesNotMatch(gen, /s\.(start|end|startMs|endMs)\s*=/, '热词套用不许碰时间戳');
+});
+
+test('被热词改过字的句子必须丢掉词级时间戳（2026-11-15 实机实测）', () => {
+  /*
+   * 纠正改的是整句 text，words[] 里的字还是错的；而 2026-11-13 起字幕按词成行，
+   * 于是「这老师→祝老师」明明生效了，srt 里照样打出「这老师」。
+   * 词槽与整句字数对不上（ASR 词表不含标点），新字没法准确回填，
+   * 所以改过的句子一律退回整句字幕：宁可少一层逐词对齐，也不把错字烧回画面。
+   */
+  const i = gen.indexOf('const fixed = applyHotwords(raw, rules, fired);');
+  assert.ok(i > 0, '热词套用处必须先知道这句有没有被改');
+  const block = gen.slice(i, i + 700);
+  assert.match(block, /if \(fixed === raw\) return s;/, '没改到的句子要原样保留词级时间，别把逐词对齐白白丢掉');
+  assert.match(block, /Array\.isArray\(out\.words\) && out\.words\.length/, '只在真有词级时间戳时才处理');
+  assert.match(block, /out\.words = undefined;/, '改过的句子必须清掉词级时间戳');
 });
