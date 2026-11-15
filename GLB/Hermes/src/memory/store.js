@@ -2600,6 +2600,9 @@ return stmt.run({
       status: r.status,
       autoApplied: !!r.auto_applied,
       hotwordId: r.hotword_id,
+      // createdAt 是"这条建议上次被扫出来"的时间：采纳/忽略只动 updated_at，
+      // 用它算"上次体检"才不会被自己的点击把时间顶新
+      createdAt: r.created_at,
       updatedAt: r.updated_at,
     }));
   }

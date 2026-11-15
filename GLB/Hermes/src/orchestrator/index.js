@@ -2168,7 +2168,13 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
            * 副作用藏进了一个只读动作里。所以这里带上上次扫描时间和归属，
            * 界面上要写"上次体检：几分钟前"，想重算就明确点「重扫」。
            */
-          const last = stored.reduce((a, b) => ((a && a.updatedAt >= b.updatedAt) ? a : b), stored[0]);
+          /*
+           * "上次体检"取各行 created_at 的最大值，不是 updated_at ——
+           * 采纳/忽略也会写 updated_at，用它算会让用户点一下就看到"上次体检：刚刚"，
+           * 其实那场素材根本没重扫过。created_at 只在扫出新建议时变，
+           * 宁可说早（上次真扫过的时间），不能说晚。
+           */
+          const last = stored.reduce((a, b) => ((a && a.createdAt >= b.createdAt) ? a : b), stored[0]);
           /*
            * sqlite 的 datetime('now') 给的是 UTC 裸串（"2026-11-15 11:39:19"），
            * 前端 Date.parse 会当本地时间读 —— 差 8 小时，界面就会说
@@ -2180,7 +2186,7 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
             videoKey,
             scanned: false,
             collection: stored.find((x) => x.collection)?.collection ?? null,
-            lastScannedAt: toIso(last && last.updatedAt),
+            lastScannedAt: toIso(last && last.createdAt),
             pendingCount: stored.filter((x) => x.status === 'pending').length,
             suggestions: stored,
             note: '这一轮没重扫，用的是上次体检的台账。要看最新结果请点「重扫」。',
