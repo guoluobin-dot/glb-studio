@@ -36,10 +36,23 @@ function fnText(sig) {
 
 test('今晚那种 ECONNREFUSED 文案 + ENOBUFS 错误码要判成本机资源问题', () => {
   const fn = loadClassifier();
-  // Node 在 Windows 上把 WSAENOBUFS 报成 ECONNREFUSED 文案，只有 errno 是真的
-  assert.equal(fn({ code: 'ECONNREFUSED', errno: -4078, message: 'connect ECONNREFUSED 127.0.0.1:17841' }), 'local-resource');
   assert.equal(fn({ message: '由于系统缓冲区空间不足或队列已满，不能执行套接字上的操作。 (127.0.0.1:17841)' }), 'local-resource');
   assert.equal(fn(Object.assign(new Error('no buffer space available'), { code: 'ENOBUFS' })), 'local-resource');
+});
+
+/*
+ * 这条是修自己修出来的坑（2026-11-15）。
+ * 第一版把 errno -4078 当 WSAENOBUFS 的证据，但这台机器的 Node 上
+ * "端口根本没人监听"也是 ECONNREFUSED/-4078 —— 照 errno 判，守护会把
+ * 真死掉的服务当成本机资源问题，从此不再自愈，比乱杀乱拉更糟。
+ * 所以判据只能是错误文案。
+ */
+test('端口没人监听（服务真死了）绝不能误判成本机资源问题', () => {
+  const fn = loadClassifier();
+  assert.equal(fn({ code: 'ECONNREFUSED', errno: -4078, message: 'connect ECONNREFUSED 127.0.0.1:17999' }), 'down',
+    'ECONNREFUSED/-4078 是最常见的"服务没起"，必须让守护重拉');
+  assert.equal(fn(new Error('connect EADDRNOTAVAIL 127.0.0.1:17841')), 'down');
+  assert.equal(fn(new Error('HTTP 500')), 'down');
 });
 
 test('真的连不上（服务没起来）必须仍然判成 down，否则守护不再自愈', () => {

@@ -645,6 +645,31 @@ export class MemoryStore {
        created_at TEXT DEFAULT (datetime('now')),
        PRIMARY KEY (rule_id, video_key)
      );
+
+    /*
+     * 措辞体检的建议台账（2026-11-15）。
+     *
+     * 为什么落库而不是每次现算：老板"忽略"过的建议必须记住，
+     * 否则同一场直播每次打开面板都拿同样的东西问她，功能再好也会被关掉。
+     * status: pending（待确认）/ accepted（已采纳成规则）/ dismissed（老板说不是错）
+     */
+     CREATE TABLE IF NOT EXISTS hotword_suggestions (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       video_key TEXT NOT NULL,
+       collection TEXT,
+       from_word TEXT NOT NULL,
+       to_word TEXT NOT NULL,
+       count INTEGER DEFAULT 0,
+       anchor_count INTEGER DEFAULT 0,
+       confidence REAL DEFAULT 0,
+       reason TEXT,
+       examples TEXT,
+       status TEXT DEFAULT 'pending',
+       hotword_id INTEGER,
+       auto_applied INTEGER DEFAULT 0,
+       created_at TEXT DEFAULT (datetime('now')),
+       updated_at TEXT DEFAULT (datetime('now'))
+     );
     `;
 
     /*
@@ -2353,7 +2378,7 @@ return stmt.run({
     const col = this._resolveCollection(collection);
     return this.db.prepare(`
       SELECT * FROM review_edits
-      WHERE (@col IS NULL OR collection IS NULL OR collection = @col)
+      WHERE (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       ORDER BY id DESC
       LIMIT @limit
     `).all({ col: col || null, limit });
@@ -2367,7 +2392,7 @@ return stmt.run({
     const col = this._resolveCollection(collection);
     return this.db.prepare(`
       SELECT * FROM review_edits
-      WHERE kind = @kind AND (@col IS NULL OR collection IS NULL OR collection = @col)
+      WHERE kind = @kind AND (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       ORDER BY id DESC
       LIMIT @limit
     `).all({ kind, col: col || null, limit });
@@ -2436,7 +2461,7 @@ return stmt.run({
     const col = this._resolveCollection(collection);
     const rows = this.db.prepare(`
       SELECT * FROM hotwords
-      WHERE (@col IS NULL OR collection IS NULL OR collection = @col)
+      WHERE (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       ORDER BY LENGTH(from_word) DESC
     `).all({ col: col || null });
     return rows.map((r) => ({ id: r.id, collection: r.collection, from: r.from_word, to: r.to_word, hits: r.hits }));
@@ -2503,6 +2528,101 @@ return stmt.run({
       }
     }
     return added;
+  }
+
+  /**
+   * 写入一场直播的措辞建议。
+   * 已 dismissed 的不再复活（那是老板的判断）；已 accepted 的只更新统计；
+   * 其余按 (video_key, from, to) 覆盖指标。
+   */
+  saveHotwordSuggestions({ videoKey, collection = null, rows = [] } = {}) {
+    const key = String(videoKey || '');
+    if (!key) return { inserted: 0, updated: 0, skipped: 0 };
+    let inserted = 0; let updated = 0; let skipped = 0;
+    const find = this.db.prepare('SELECT id, status FROM hotword_suggestions WHERE video_key = ? AND from_word = ? AND to_word = ?');
+    const ins = this.db.prepare(`
+      INSERT INTO hotword_suggestions
+        (video_key, collection, from_word, to_word, count, anchor_count, confidence, reason, examples, status, auto_applied)
+      VALUES (@videoKey, @collection, @from_word, @to_word, @count, @anchor_count, @confidence, @reason, @examples, @status, @auto_applied)
+    `);
+    const upd = this.db.prepare(`
+      UPDATE hotword_suggestions
+        SET count = @count, anchor_count = @anchor_count, confidence = @confidence,
+            reason = @reason, examples = @examples, collection = @collection,
+            updated_at = datetime('now')
+      WHERE id = @id
+    `);
+    for (const r of rows) {
+      const ex = find.get(key, r.from, r.to);
+      const base = {
+        id: ex?.id,
+        videoKey: key,
+        collection: collection || null,
+        from_word: r.from,
+        to_word: r.to,
+        count: Number(r.count || 0),
+        anchor_count: Number(r.anchorCount || 0),
+        confidence: Number(r.confidence || 0),
+        reason: String(r.reason || ''),
+        examples: JSON.stringify(r.examples || []),
+        auto_applied: r.autoAccept ? 1 : 0,
+      };
+      /*
+       * 已忽略的建议不再进列表（那是老板的判断），但指标照样更新：
+       * 台账要如实反映"这个词现在出现多少次"，将来想复查"当初忽略对不对"才有依据。
+       */
+      if (ex && ex.status === 'dismissed') { upd.run(base); skipped++; continue; }
+      if (ex) { upd.run(base); updated++; continue; }
+      ins.run({ ...base, status: r.status || 'pending' });
+      inserted++;
+    }
+    return { inserted, updated, skipped };
+  }
+
+  listHotwordSuggestions({ videoKey = null, status = null, limit = 60 } = {}) {
+    const where = [];
+    const p = {};
+    if (videoKey) { where.push('video_key = @videoKey'); p.videoKey = String(videoKey); }
+    if (status) { where.push('status = @status'); p.status = status; } else { where.push("status <> 'dismissed'"); }
+    const sql = `SELECT * FROM hotword_suggestions ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       ORDER BY auto_applied DESC, confidence DESC, count DESC LIMIT @limit`;
+    return this.db.prepare(sql).all({ ...p, limit: Number(limit) || 60 }).map((r) => ({
+      id: r.id,
+      videoKey: r.video_key,
+      collection: r.collection,
+      from: r.from_word,
+      to: r.to_word,
+      count: r.count,
+      anchorCount: r.anchor_count,
+      confidence: r.confidence,
+      reason: r.reason,
+      examples: (() => { try { return JSON.parse(r.examples || '[]'); } catch { return []; } })(),
+      status: r.status,
+      autoApplied: !!r.auto_applied,
+      hotwordId: r.hotword_id,
+      updatedAt: r.updated_at,
+    }));
+  }
+
+  getHotwordSuggestion(id) {
+    return this.db.prepare('SELECT * FROM hotword_suggestions WHERE id = ?').get(Number(id)) || null;
+  }
+
+  /** 采纳一条建议 = 落成 hotwords 规则（作用域跟着这条建议走，绝不写进通用） */
+  acceptHotwordSuggestion(id) {
+    const row = this.getHotwordSuggestion(id);
+    if (!row) return { ok: false, error: '建议不存在' };
+    const r = this.addHotword(row.collection, row.from_word, row.to_word);
+    if (!r.ok) return r;
+    this.db.prepare("UPDATE hotword_suggestions SET status='accepted', hotword_id=?, updated_at=datetime('now') WHERE id=?")
+      .run(r.id, row.id);
+    return { ok: true, id: r.id, updated: r.updated, suggestionId: row.id };
+  }
+
+  dismissHotwordSuggestion(id) {
+    const r = this.db.prepare("UPDATE hotword_suggestions SET status='dismissed', updated_at=datetime('now') WHERE id=?")
+      .run(Number(id));
+    return r.changes > 0;
   }
 
   /**
@@ -2673,7 +2793,7 @@ getEditStyleSummary(collection = undefined) {
     const q = (kind) => this.db.prepare(`
       SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(text)),0) AS chars
       FROM review_edits
-      WHERE kind = @kind AND (@col IS NULL OR collection IS NULL OR collection = @col)
+      WHERE kind = @kind AND (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
     `).get({ kind, col: col || null });
     const c = q('cut');
     const k = q('keep');
@@ -2704,7 +2824,7 @@ getEditStyleSummary(collection = undefined) {
       SELECT substr(text, 1, 6) AS opening, COUNT(*) AS n
       FROM review_edits
       WHERE kind = 'cut' AND text IS NOT NULL AND length(text) >= 4
-        AND (@col IS NULL OR collection IS NULL OR collection = @col)
+        AND (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       GROUP BY opening
       ORDER BY n DESC
       LIMIT @limit

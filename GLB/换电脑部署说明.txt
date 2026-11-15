@@ -170,7 +170,7 @@ Hermes\config\default.json 的 security.extraAllowedDirs，当前放开整个 E 
 
 6. 自检
    cd /d D:\GLB\Hermes && ..\node\node.exe scripts\run-tests.mjs
-   全量单测 360 个，不需要任何服务在跑。
+   全量单测 368 个，不需要任何服务在跑。
 
 
 【开机自启与系统设置】

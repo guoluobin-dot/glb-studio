@@ -150,7 +150,15 @@ function classifyProbeError(err) {
 		err && err.message,
 		err && Array.isArray(err.errors) ? err.errors.join(' ') : '',
 	].join(' ');
-	if (/ENOBUFS|10055|-4078|缓冲区空间不足|队列已满|No buffer space|资源不足|EMFILE|Cannot allocate/i.test(blob)) return 'local-resource';
+	/*
+	 * 只认错误文案，不认 errno（2026-11-15 自己踩出来的）。
+	 *
+	 * 我一开始把 -4078 当成 WSAENOBUFS 的证据，实测错了：这台机器的 Node 上，
+	 * "端口根本没人监听"同样报 code=ECONNREFUSED、errno=-4078。
+	 * 按 errno 判会把"服务真死了"误判成本机资源问题 —— 守护从此不再自愈，
+	 * 那比原来的乱杀乱拉更糟。WSAENOBUFS 唯一可靠的特征就是那句中文/英文文案。
+	 */
+	if (/ENOBUFS|缓冲区空间不足|队列已满|No buffer space|Cannot allocate memory|too many open files|EMFILE/i.test(blob)) return 'local-resource';
 	return 'down';
 }
 

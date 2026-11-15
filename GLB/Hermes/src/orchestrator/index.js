@@ -24,6 +24,8 @@ import { HitAnalyzer } from '../analyzer/hit-analyzer.js';
 import { SentenceCutter } from '../analyzer/sentence-cutter.js';
 import { DeepAnalyzer } from '../analyzer/deep-analyzer.js';
 import { LiveAnalyzer } from '../analyzer/live-analyzer.js';
+import { loadLexicon } from '../analyzer/term-corrector.js';
+import { buildConfusables, extractAppellations, suggestCorrections, buildAnchors } from '../analyzer/hotword-suggest.js';
 // 打回重剪链路已下线：describeTextless / charRangeToTime / normalizeRanges 只服务于
 // 审片台（review-packet）与打回分支的 textCuts，两处都已删除，故不再引入。
 // review-learning.js 的 buildLearningRecord 同样只有打回分支调用（见下方删除说明），
@@ -1020,6 +1022,125 @@ export class Orchestrator {
   }
 
   /**
+   * 取这场直播的逐句文本，只用于措辞体检（界面读稿走 /pipeline/transcript，不动它）。
+   * 优先级与那个接口一致：asr 副产物 → 清洗正字稿缓存 → 分段摘要。
+   */
+  _scanSentences(videoPath) {
+    const vid = this.store.getLiveVideoIdByPath?.(videoPath);
+    if (!vid) return { error: '这条直播还没登记，请先在素材页导入并分析' };
+    const asrPath = String(
+      this.store.db.prepare('SELECT asr_path FROM live_videos WHERE id = ?').get(vid)?.asr_path || ''
+    ).trim();
+    if (asrPath && existsSync(asrPath)) {
+      try {
+        const j = JSON.parse(readFileSync(asrPath, 'utf8'));
+        const segs = Array.isArray(j?.segments) ? j.segments : (Array.isArray(j) ? j : []);
+        if (segs.length) return { source: 'asr-file', sentences: segs.map((s) => ({ text: String(s.text || s.word || '') })) };
+      } catch { /* 半截文件，落到下一级 */ }
+    }
+    try {
+      const base = basename(videoPath);
+      const stems = [...new Set([base, base.replace(/\.\w+$/, '')].filter(Boolean))];
+      const esc = (s) => s.replace(/[\\%_]/g, (m) => '\\' + m);
+      for (const stem of stems) {
+        const rows = this.store.db
+          .prepare("SELECT segments FROM sentence_clean_cache WHERE video_key LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 3")
+          .all(esc(stem) + '%');
+        for (const row of rows) {
+          try {
+            const segs = JSON.parse(row.segments);
+            if (Array.isArray(segs) && segs.length) {
+              return { source: 'clean-cache', sentences: segs.map((s) => ({ text: String(s.text || '') })) };
+            }
+          } catch { /* 这条烂了试下一条 */ }
+        }
+      }
+    } catch { /* 表没建/库忙 */ }
+    const briefs = (this.store.getLiveSegmentsByVideo?.(vid) || [])
+      .map((s) => ({ text: String(s.transcript_summary || '') }))
+      .filter((x) => x.text);
+    if (!briefs.length) return { error: '这条素材还没有逐句稿，请先跑一次转写/分析' };
+    return { source: 'live-summary', sentences: briefs };
+  }
+
+  /**
+   * 措辞体检：认出"同一个词被听成好几种写法"，能确定的自动入库，其余留成一键建议。
+   *
+   * 为什么值得做：老板原来只能在出片台一个词一个词手打 —— 她给祝老师手加的
+   * 陈老师/汪老师/周老师/这老师 四条本来就是同一类听错；一场直播里
+   * 「祝老师」出现 64 次、「周老师」3 次这种悬殊分布，机器看得出来。
+   *
+   * 但自动改文案的代价是不对称的：改对没人察觉，改错会把真人的名字写进稿子。
+   * 所以自动落地只认最硬的一类（见 hotword-suggest.js），其余一律等人确认，
+   * 而被"忽略"过的建议永不再问。
+   */
+  _scanHotwordSuggestions(videoPath) {
+    const read = this._scanSentences(videoPath);
+    if (read.error) return read;
+    const vid = this.store.getLiveVideoIdByPath?.(videoPath);
+    const collection = this._collectionOfLiveVideo(vid) || null;
+    const existing = this.store.getHotwords(collection) || [];
+    /*
+     * 同音混淆样本两处来源：
+     *   1) config/singing-terms.json 的 corrections（老板手维护的领域词表）；
+     *   2) 已经确认过的 hotwords —— 这是"教过一次就记住"：老板确认
+     *      「这老师→祝老师」之后，这↔祝 就是本机认可的同音对，
+     *      下一场再出现同类变体可以直接自动入库。
+     */
+    let termPairs = {};
+    try {
+      const lex = loadLexicon();
+      if (lex?.enabled) termPairs = Object.fromEntries(lex.corrections || []);
+    } catch { /* 词表读不到就只用 hotwords */ }
+    const merge = (a, b) => {
+      const m = new Map(a);
+      for (const [k, v] of b) m.set(k, new Set([...(m.get(k) || []), ...v]));
+      return m;
+    };
+    const conf = merge(buildConfusables(termPairs), buildConfusables(existing));
+    // 「X老师 → Y老师」这类同长度更正，取字干对（祝>这）
+    const stemPair = (from, to) => {
+      const f = String(from || ''); const t = String(to || '');
+      if (!f || !t || f.length !== t.length || f === t) return '';
+      for (let n = 1; n <= 2; n++) {
+        if (f.slice(-n) === t.slice(-n) && f.length > n) return t.slice(0, -n) + '>' + f.slice(0, -n);
+      }
+      return '';
+    };
+    const found = extractAppellations(read.sentences);
+    const anchors = buildAnchors(found, { ipName: collection, existing });
+    const confirmedPairs = existing.map((h) => stemPair(h.from, h.to)).filter(Boolean);
+    const rows = suggestCorrections(read.sentences, {
+      anchors, ipName: collection, confusables: conf, existing, confirmedPairs,
+    });
+    const videoKey = basename(String(videoPath || ''));
+    const autoApplied = [];
+    for (const s of rows) {
+      if (!s.autoAccept) continue;
+      // 作用域跟着这场素材的归属走，绝不写进"通用"（通用会改到别人的稿子）
+      const r = this.store.addHotword(collection, s.from, s.to);
+      if (!r.ok) continue;
+      s.status = 'accepted';
+      s.hotwordId = r.id;
+      autoApplied.push({ from: s.from, to: s.to, confidence: s.confidence, ruleId: r.id, updated: !!r.updated });
+    }
+    this.store.saveHotwordSuggestions({ videoKey, collection, rows });
+    console.log(`[HotwordSuggest] ${videoKey}：读 ${read.sentences.length} 句（${read.source}）`
+      + `，认出 ${found.length} 种称谓，建议 ${rows.length} 条，自动入库 ${autoApplied.length} 条`
+      + (autoApplied.length ? '：' + autoApplied.map((a) => a.from + '→' + a.to).join('、') : ''));
+    return {
+      ok: true,
+      videoKey,
+      source: read.source,
+      collection,
+      sentences: read.sentences.length,
+      appellations: found.slice(0, 10),
+      autoApplied,
+      suggestions: this.store.listHotwordSuggestions({ videoKey }),
+    };
+  }
+
+  /**
    * 打回重剪链路已下线，但这个方法整体保留：
    * 它由 /pipeline/clip（用户勾选）与 /pipeline/set-selection 共用，
    * 里面的 byId/byIndex 双键映射、superseded 段回捞、cuts 夹紧都是出片共用逻辑，
@@ -1840,6 +1961,73 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
         res.json({ ok });
       } catch (err) {
         res.status(500).json({ error: err.message });
+      }
+    });
+
+    /*
+     * 措辞体检接口。
+     *
+     * GET 是"面板打开就有东西看"：库里已有这场直播的建议就直接返回（不重扫，
+     * 一场三小时直播的逐句稿扫一遍虽只要几十毫秒，但没必要每次刷新都算）；
+     * 一条都没有才现扫。?refresh=1 强制重扫（老板刚加了词表、或重跑过分析时用）。
+     */
+    this.app.get('/memory/hotword-suggestions', this.requireReadAuth, (req, res) => {
+      try {
+        const raw = String(req.query?.videoPath || '').trim();
+        if (!raw) return res.status(400).json({ error: 'videoPath required' });
+        const videoPath = raw.replace(/\\/g, '/');
+        const videoKey = basename(videoPath);
+        const stored = this.store.listHotwordSuggestions({ videoKey });
+        if (stored.length && String(req.query?.refresh || '') !== '1') {
+          return res.json({ ok: true, videoKey, scanned: false, suggestions: stored });
+        }
+        const r = this._scanHotwordSuggestions(videoPath);
+        if (r.error) return res.status(400).json({ error: r.error });
+        return res.json({ ...r, scanned: true });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
+      }
+    });
+
+    this.app.post('/memory/hotword-suggestions/scan', this.requireWriteAuth, (req, res) => {
+      try {
+        const raw = String((req.body || {}).videoPath || '').trim();
+        if (!raw) return res.status(400).json({ error: 'videoPath required' });
+        const r = this._scanHotwordSuggestions(raw.replace(/\\/g, '/'));
+        if (r.error) return res.status(400).json({ error: r.error });
+        return res.json(r);
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
+      }
+    });
+
+    // 采纳/忽略。忽略要落库：同一场直播反复问同一个问题，用户会直接关掉这个功能。
+    this.app.post('/memory/hotword-suggestions/accept', this.requireWriteAuth, (req, res) => {
+      try {
+        const id = Number((req.body || {}).id);
+        if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ error: 'id required' });
+        const r = this.store.acceptHotwordSuggestion(id);
+        if (!r.ok) return res.status(400).json({ error: r.error || '采纳失败' });
+        return res.json({
+          ok: true,
+          id: r.id,
+          updated: !!r.updated,
+          appliesOn: 'next-read',
+          hint: '已存成更正规则（作用域跟着这场素材的老师走）。下次读稿生效，已渲染的成片不会自动变。',
+        });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
+      }
+    });
+
+    this.app.post('/memory/hotword-suggestions/dismiss', this.requireWriteAuth, (req, res) => {
+      try {
+        const id = Number((req.body || {}).id);
+        if (!Number.isFinite(id) || id <= 0) return res.status(400).json({ error: 'id required' });
+        const ok = this.store.dismissHotwordSuggestion(id);
+        return res.json({ ok });
+      } catch (err) {
+        return res.status(500).json({ error: err.message });
       }
     });
 
@@ -4980,6 +5168,17 @@ body.embed{overflow-y:auto}body.embed main{max-width:none;padding:12px 14px 18px
 <div id="pick-list" style="font-size:12px;color:#8f95a3">加载中…</div>
 </div>
 </div>
+<div class="card"><h2>🔤 措辞体检 <small>自己认出"同一个词被听成几种写法"，能确定的直接入库，其余等你一键确认</small></h2>
+<p class="desc">扫这场直播的逐句稿：正名出现几十次、某个写法只出现一两次，而且只差同音字 —— 大概率是听错。
+<b>只有</b>「与正名只差同音字 + 目标就是这场素材自己的老师 + 这个字对你已经确认过一次」才会自动入库；
+换成另一个姓氏（周 / 郑 / 马…）永远只给建议，因为那很可能是<b>真人</b>，自动改掉等于把别人的名字写进她的稿子。
+点「不是错」之后，这条建议在这场素材里不会再来烦你。</p>
+<div class="row" style="margin-bottom:10px">
+<input id="hw-scan-path" class="ctl" placeholder="粘贴直播完整路径（留空=用上面那条）" style="flex:1;min-width:280px">
+<button class="btn small" onclick="scanHotwords(1)">🔤 重新体检</button>
+</div>
+<div id="hw-sug-list" style="font-size:12px;color:#8f95a3">填好路径点「重新体检」。</div>
+</div>
 <div class="card"><h2>成片（字幕烧录 + 顶部标题 + 首帧封面）</h2>
 <p class="desc">每个片段产出：<code>*_final.mp4</code>（烧好字幕和标题，直接发）＋ <code>.srt</code> ＋ <code>*_cover.jpg</code>。文件在 <code id="finished-path"></code>。当天成片显示在这里，往期的自动归档（右上角📦可看，文件一直都在）。</p>
 <div id="out-list" class="grid2">加载中…</div>
@@ -5527,6 +5726,45 @@ document.addEventListener('keydown',e=>{if(e.key!=='r'&&e.key!=='R')return;const
  const i=RATES.indexOf(v.playbackRate);v.playbackRate=RATES[(i+1)%RATES.length];window._lastVideo=v;showBadge(v);});
 document.addEventListener('play',e=>{if(e.target.tagName==='VIDEO')window._lastVideo=e.target;},true);
 })();
+// ─── 措辞体检面板 ───
+// 建议本身可能成百上千条吗？不会：一场直播的称谓变体通常个位数，所以这里不分页、不虚拟滚动，
+// 一次渲染完，让用户一眼看完就决定。
+async function scanHotwords(refresh){
+ const box=document.getElementById('hw-sug-list');
+ const p=(document.getElementById('hw-scan-path').value.trim()||document.getElementById('sentence-path').value.trim());
+ if(!p){box.textContent='先粘贴这条直播的完整路径（和上面「逐句成片」用的是同一个路径）';return;}
+ box.textContent='体检中…（读逐句稿 + 统计称谓，几秒内）';
+ try{
+  const r=await api('/memory/hotword-suggestions?videoPath='+encodeURIComponent(p)+(refresh?'&refresh=1':''),{},0);
+  if(r.error){box.textContent='体检失败：'+r.error;return;}
+  const auto=r.autoApplied||[];
+  const list=(r.suggestions||[]).filter(s=>s.status!=='accepted');
+  let h='<div style="color:var(--txt)">读了 '+r.sentences+' 句（'+r.source+'），认出 '+(r.appellations||[]).length+' 种称谓，归档 '+esc(r.collection||'通用')+'。</div>';
+  if((r.appellations||[]).length)h+='<div style="margin:4px 0;color:#8f95a3">'+r.appellations.map(a=>esc(a.token)+'×'+a.count).join('　')+'</div>';
+  if(auto.length)h+='<div style="margin:6px 0;color:#7fd1a4">已自动入库：'+auto.map(a=>'「'+esc(a.from)+'」→「'+esc(a.to)+'」').join('、')+'（下次读稿生效）</div>';
+  if(!list.length)h+='<div style="margin-top:6px;color:#7fd1a4">没有待确认的建议 —— 要么都处理过，要么这场没发现可疑措辞。</div>';
+  else h+=list.map(s=>'<div style="display:flex;gap:8px;align-items:center;margin-top:6px;border-top:1px solid var(--line);padding-top:6px">'
+    +'<b style="min-width:130px">'+esc(s.from)+' → '+esc(s.to)+'</b>'
+    +'<span style="color:#8f95a3;white-space:nowrap">本场 '+s.count+' 次 / 正名 '+s.anchorCount+' 次</span>'
+    +'<span style="color:#8f95a3">'+esc(s.reason||'')+'</span>'
+    +'<span style="flex:1;color:#8f95a3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="'+esc((s.examples||[])[0]||'')+'">'+esc((s.examples||[])[0]||'')+'</span>'
+    +'<button class="btn small" onclick="acceptSug('+s.id+')">采纳</button>'
+    +'<button class="btn small" onclick="dismissSug('+s.id+')">不是错</button></div>').join('');
+  box.innerHTML=h;
+ }catch(e){box.textContent='体检失败：'+e.message;}
+}
+async function acceptSug(id){
+ try{const r=await api('/memory/hotword-suggestions/accept',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})},0);
+  toast(r&&r.hint?r.hint:'已采纳成更正规则','ok');scanHotwords(0);}
+ catch(e){toast('采纳失败：'+e.message,'err');}
+}
+async function dismissSug(id){
+ const ok=await askConfirm('标记为"不是错"？\n\n这场素材里以后不会再问这条（其它素材照常重新判断）。','不是错');
+ if(!ok)return;
+ try{await api('/memory/hotword-suggestions/dismiss',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})},0);
+  toast('已忽略','ok');scanHotwords(0);}
+ catch(e){toast('忽略失败：'+e.message,'err');}
+}
 </script>
 </body>
 </html>`;

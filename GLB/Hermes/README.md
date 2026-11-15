@@ -92,7 +92,7 @@ Hermes/
 │   ├── copywriting-presets.json  # 话术预设模板
 │   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
 ├── upload/  hits/  live/  temp/  query/
-├── scripts/run-tests.mjs         # 全量单测（360 个，不依赖任何在跑的服务）
+├── scripts/run-tests.mjs         # 全量单测（368 个，不依赖任何在跑的服务）
 └── docs/ARCHITECTURE.md
 ```
 
@@ -344,6 +344,8 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
 | GET | `/api/memory-picks` * | 每次按记忆挑句挑了哪些句子（口味核对） |
 | GET/POST | `/api/keep-extra` * | 必留段 |
 | GET/POST/DELETE | `/memory/hotwords` | 热词表（转写纠错用） |
+| GET | `/memory/hotword-suggestions` | 措辞体检的建议（`?videoPath=` 必填，`&refresh=1` 强制重扫） |
+| POST | `/memory/hotword-suggestions/scan` · `/accept` · `/dismiss` | 重扫 / 采纳成规则 / 标记"不是错" |
 | GET | `/memory/edit-archives` * / POST `/memory/edit-records` | 你的剪辑改动回流成学习样本 |
 | POST | `/openings/mine` | 从素材里挖开头钩子候选 |
 | POST | `/pipeline/bridge-sync` | 记忆桥手动双向同步（每小时自动跑一次） |
@@ -373,6 +375,36 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
 
 `hotwords.hits` = 这条纠正被多少条**素材**真正用到过（同一场直播重出片只算一次，
 台账在 `hotword_hit_videos`）。长期 0 的就是死规则，可以删。
+
+### 措辞体检：自己找出"同一个词被听成几种写法"（2026-11-15）
+
+老板原来只能在出片台一个词一个词手打。她给祝老师加的
+陈老师/汪老师/周老师/这老师 四条本来就是同一类听错 —— 一场直播里
+「祝老师」出现 65 次、「周老师」3 次，这种悬殊分布机器完全看得出来。
+
+`src/analyzer/hotword-suggest.js` 的做法：
+
+- **称谓只按中文人名的形状抽取**（复合姓或单姓，或出现在"跟 / 买到 / 告诉 / 信任…"
+  这类必须是人名的语境框里）。直接"后缀前取 1~3 个字"会把「同学说老师」
+  「不要说老师」当成称谓 —— 实测一场直播抽出 178 种，绝大多数是句子碎片。
+- **同音混淆表自动学出来**：`singing-terms.json` 的 `corrections` 是老板手改的
+  错→对样本，从中逐位提取可混淆的字对（生↔声、息↔习、鸣↔名…）；
+  **已确认的 hotwords 也进这张表** —— 这就是"教过一次就记住"。
+- **分级，宁可漏不能错**：
+  - 自动入库只认「与正名只差同音混淆位 + 目标是本场素材自己的老师 +
+    这个字对老板已经确认过一次」，作用域跟着这场素材的归属走，绝不写进通用；
+  - 另一个姓氏（周 / 郑 / 马 / 张…）永远只给建议，因为那很可能是真人 ——
+    自动改掉等于把别人的名字写进她的稿子；
+  - 点过"不是错"的建议，这场素材永不再问（`hotword_suggestions.status`）。
+
+实测这场 1772 句的直播：认出 9 种称谓，其中 2 种（周 / 这）已经在她的规则里、
+不再重复建议，剩下 6 种全部标为"另一个姓氏，可能是真人"待确认，自动入库 0 条。
+
+顺带修掉一个既有缺陷：`getHotwords` / `getReviewEdits` 等 5 处 SQL 写成
+`(@col IS NULL OR collection IS NULL OR collection = @col)`，`@col` 为 null 时
+第一项恒真 —— 于是"只要通用"的调用会拿到**所有老师**的规则和剪辑样本。
+后果是没绑定归属的素材会被套上别人的错字更正、打分提示词里混进别的老师的口味。
+接口注释早就写明"传空串 = 纯通用"，只是实现没做到，现在按注释改对了。
 
 ### 勾选分段的解析规则（2026-11-15 加固）
 
@@ -540,7 +572,7 @@ del data\hermes.db
 
 ```
 cd GLB\Hermes
-..\node\node.exe scripts\run-tests.mjs        # 全量单测 360 个，不需要任何服务在跑
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 368 个，不需要任何服务在跑
 ```
 
 ## 许可证
