@@ -152,7 +152,26 @@ function ruleBasedClipTitle(text) {
   if (!t) return '';
   const sents = t.split(/[。！？!?；;]/).filter(Boolean);
   const pick = sents.find((s) => /[?？]/.test(s) || /怎么|如何|为什么|记住|注意|其实|原来|对了|错了|干货|方法|技巧|重点/.test(s)) || sents[0] || t;
-  return pick.slice(0, 12).replace(/[，,、和与及就还也吧啊哦嗯的了]$/, '');
+  /*
+   * 兜底标题也要"像标题"（2026-11-15）。
+   * 原来只截前 12 字，逐句稿开头的口语起头和 ASR 半截前缀都会留在标题里
+   * （"好吧，们五同学们记住你…"），界面看到的其实是原文截断而不是标题。
+   */
+  const cleaned = pick
+    // 交替分支是最左匹配，"好吧"必须排在"好啦?"前面，否则只剩个"吧"字开头
+    .replace(/^(嗯+|哦+|啊+|哎+|好吧|好啦?|来|亲|那么|那|然后|就是|所以说?|因此|其实)[，,]?/, '')
+    .replace(/^[们你我他她它][一二三四五六七八九]?(?=(同学|老师们|老师|同学们))/, '')
+    .replace(/^[，、]/, '');
+  const body = cleaned || pick;
+  if (!body) return '';
+  // 断在半句话上比短一点更难看：从右往左找一个自然停顿，找不到再硬截
+  let cut = body.slice(0, 16);
+  if (body.length > 16) {
+    const m = body.slice(0, 18).match(/^(.{6,16})[，,、;；]/);
+    if (m) cut = m[1];
+    else cut = cut.replace(/[，,、和与及就还也吧啊哦嗯的了是在把和]$/, '');
+  }
+  return cut;
 }
 
 function filterInteractionSegs(segs) {
@@ -3190,6 +3209,16 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
         if (!Array.isArray(candidates) || candidates.length === 0) {
           return res.status(400).json({ error: 'candidates required' });
         }
+      /*
+       * 起名要用本地模型，而模型冷加载实测要 17 秒（热了以后 8 条标题只要 3.3 秒），
+       * ollama 客户端的 keep_alive 只有 5 分钟 —— 老板隔一会儿点一次，每次都是冷的。
+       * 所以挑句一开头就并行丢一个极小的请求把模型顶进显存，
+       * 等真走到起名那步，等待时间从 17 秒掉到几秒。
+       */
+      const warmUp = this.ollama
+        .generate('只回一个字：好', '好', { maxTokens: 8, temperature: 0, timeout: 45000 })
+        .then(() => 'ok')
+        .catch((e) => '跳过：' + e.message);
         // 三档时长（桌面端“寻找深度高价值”弹窗）：短 30-60s / 中 1-3min / 长 3-9min。
         // 不传 durationMode 时走老逻辑（爆款中位数时长偏好），完全兼容旧桌面端。
         const MODES = {
@@ -3374,12 +3403,23 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
               pieces = picked.sort((a, b) => a.startSec - b.startSec);
             }
             if (pieces.length) {
+              /*
+               * 这个 10 秒硬超时就是"标题完全不像爆款"的根因（2026-11-15 实测）。
+               *
+               * 模型冷加载 17 秒 > 10 秒，于是每次点按钮都必然走 catch；
+               * 而 catch 里只留一句日志，pieces 的 title 保持挑句层塞进去的
+               * 逐句稿开头 —— 界面显示的就是"好吧，们五同学们记住你，别害怕人生啊"
+               * 这种带 ASR 错字的原文截断，还因为几条互相重复被加上"·第1处"。
+               * 上面已经并行预热模型，这里等它跑完就行；起名函数内部本身有规则兜底，
+               * 所以无论成败都不会再把原文当标题交出去。
+               */
               try {
-                pieces = await Promise.race([
-                  this.renameMemoryPicksWithLlm(pieces, videoName),
-                  new Promise((_, rej) => setTimeout(() => rej(new Error("起名超时 10s")), 10000)),
-                ]);;
-              } catch (e) { console.warn('[MemoryPick] 起名失败，保持首句标题:', e.message); }
+                await warmUp;
+                pieces = await this.renameMemoryPicksWithLlm(pieces, videoName);
+              } catch (e) {
+                console.warn('[MemoryPick] 起名失败，逐条用规则起名:', e.message);
+                pieces = pieces.map((g) => ({ ...g, title: ruleBasedClipTitle(g.text) || g.title }));
+              }
             }
             // 给挑出的片段补理由（界面悬停要能解释"为什么是这几段"）
 
@@ -4640,8 +4680,15 @@ favorites: perf.favorites ?? null
   // 按记忆爆款逻辑给记忆挑句候选起新标题：参考当前文件夹已学爆款的标题风格，LLM 批量起名；失败回退首句
   async renameMemoryPicksWithLlm(groups, videoName) {
     if (!Array.isArray(groups) || !groups.length) return groups;
+    // 先把每条的规则标题算好：LLM 成功就覆盖，失败或漏 id 就用它，
+    // 绝不让标题停在逐句稿的开头原文上。
+    const fallbackTitles = groups.map((g) => ruleBasedClipTitle(g.text));
     try {
       let sampleTitles = [];
+      // 风格约束从记忆里量出来，不拍脑袋写死。
+      // 这位老师已学爆款标题中位 19 字（14~28），而老提示词要求"12字内"，
+      // 两个要求互相矛盾，模型只能顾头不顾尾，起出来的东西既不像记忆也不像标题。
+      let lo = 10, hi = 16;
       try {
         const active = this.getActiveCollection();
         sampleTitles = this.store.db.prepare(
@@ -4649,29 +4696,60 @@ favorites: perf.favorites ?? null
           (active ? " AND collection = ?" : "") +
           " ORDER BY id DESC LIMIT 8"
         ).all(...(active ? [active] : [])).map((r) => String(r.title).slice(0, 30)).filter(Boolean);
+        const lens = sampleTitles.map((t) => t.length).sort((a, b) => a - b);
+        if (lens.length >= 3) {
+          const med = lens[Math.floor(lens.length / 2)];
+          lo = Math.max(8, Math.round(med * 0.7));
+          hi = Math.max(lo + 4, Math.round(med * 1.3));
+        }
       } catch { /* 样例拿不到就空着，仅按内容起名 */ }
-      const items = groups.map((g, i) => ({ id: i, text: String(g.text || '').slice(0, 120) }));
+      const items = groups.map((g, i) => ({
+        id: i,
+        theme: (Array.isArray(g.hitThemes) ? g.hitThemes : []).slice(0, 2).join('、'),
+        text: String(g.text || '').slice(0, 120),
+      }));
       const cacheKey = String(videoName || '') + '|' + groups.map((g) => g.startSec).join(',') + '|' + items.map((o) => o.text.length).join(',');
       this._memTitleCache = this._memTitleCache || new Map();
       const hit = this._memTitleCache.get(cacheKey);
       if (hit) return groups.map((g, i) => (hit[i] ? { ...groups[i], title: hit[i] } : groups[i]));
-      const sys = '你是短视频标题师傅。只输出JSON数组，不要解释：[{"id":数字,"title":"标题"}]。要求：12字内口语短句，带钩子（悬念/数字/痛点/指令式），像直播间高能切片的标题，不带句号书名号。';
+      const sys = '你是短视频标题师傅。只输出JSON数组，不要解释：[{"id":数字,"title":"标题"}]。'
+        + `要求：${lo}-${hi}字口语短句，带钩子（悬念/数字/痛点/指令式），照参考标题的句式写，不带句号书名号；`
+        + '八条之间必须互不相同；不许照抄切片原文的开头；要说清这段在讲什么（唱法/歌曲/问题）。';
       const out = await this.ollama.generate(sys,
-        (sampleTitles.length ? '参考这个IP老师的历史爆款标题风格：\n' + sampleTitles.map((t, i) => (i + 1) + '. ' + t).join('\n') + '\n\n' : '') +
-        '切片内容（id|文本）：\n' + items.map((o) => `${o.id}|${o.text}`).join('\n') + '\n给每个 id 起一个新标题。', {
+        (sampleTitles.length ? `参考这位老师已学爆款的标题风格（长度和句式都照它来）：\n${sampleTitles.map((t, i) => (i + 1) + '. ' + t).join('\n')}\n\n` : '') +
+        '切片内容（id | 主题 | 原文）：\n' + items.map((o) => `${o.id} | ${o.theme || '未分类'} | ${o.text}`).join('\n') + '\n给每个 id 起一个新标题。', {
         // GPU 常满时 Ollama 推理很慢，90s 经常 abort（日志里"LLM起名失败"）。放宽到 5 分钟；真超时还有规则起名兜底
         parseJson: true, temperature: 0.6, maxTokens: 1024, timeout: 300000,
+        keepAlive: '10m',
       });
       const arr = Array.isArray(out) ? out : out.titles || out.items || [];
-      const byId = new Map(arr.map((r) => [Number(r && r.id), String((r && r.title) || '').replace(/[\r\n"]/g, '').trim().slice(0, 24)]));
-      const titles = groups.map((g, i) => byId.get(i) || '');
+      /*
+       * 先留原文长度再校验（2026-11-15）。
+       * 老写法在这里就 slice(0,24)，于是下面"超过 hi+8 就退回规则标题"的守卫
+       * 永远看不到真实长度 —— 模型写出 40 字的长句，截成 24 字照样当标题交出去。
+       */
+      const byId = new Map(arr.map((r) => [Number(r && r.id), String((r && r.title) || '').replace(/[\r\n"]/g, '').trim()]));
+      const titles = groups.map((g, i) => {
+        const t = byId.get(i) || '';
+        const src = String(g.text || '').replace(/\s+/g, '');
+        // 照抄原文开头 = 没起名；超长/太短 = 模型没按约束来。都退回规则标题。
+        if (t.length < 4 || t.length > hi + 8) return fallbackTitles[i] || '';
+        if (src.startsWith(t.replace(/\s+/g, '').slice(0, Math.min(10, t.length)))) return fallbackTitles[i] || '';
+        return t.slice(0, hi + 8);
+      });
+      // 同一批里撞车就换掉后面那条，别让界面出现两张一样的标题
+      const seenTitle = new Set();
+      for (let i = 0; i < titles.length; i++) {
+        if (!titles[i] || seenTitle.has(titles[i])) titles[i] = fallbackTitles[i] || titles[i] || '';
+        if (titles[i]) seenTitle.add(titles[i]);
+      }
       this._memTitleCache.set(cacheKey, titles);
       if (this._memTitleCache.size > 50) this._memTitleCache.delete(this._memTitleCache.keys().next().value);
-      return groups.map((g, i) => (titles[i] ? { ...groups[i], title: titles[i] } : groups[i]));
+      return groups.map((g, i) => (titles[i] ? { ...groups[i], title: titles[i] } : { ...g, title: fallbackTitles[i] || g.title }));
     } catch (err) {
       // LLM 起名失败/超时：用规则起名兜底（比"首句硬截断"更像标题，且不依赖 GPU）
       console.warn('[MemoryPick] LLM起名失败，用规则起名兜底:', err.message);
-      return groups.map((g) => (g.title ? g : { ...g, title: ruleBasedClipTitle(g.text) }));
+      return groups.map((g, i) => ({ ...g, title: fallbackTitles[i] || g.title }));
     }
   }
 
