@@ -103,7 +103,7 @@
 
 
 【自检】
-  全量单测 375 个，不需要任何服务在跑：
+  全量单测 384 个，不需要任何服务在跑：
     cd Hermes && ..\node\node.exe scripts\run-tests.mjs
 
 【排障】

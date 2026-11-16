@@ -115,7 +115,12 @@ const http = require('http');
 
 function httpGetJson(url, timeoutMs) {
 	return new Promise((resolve, reject) => {
-		const req = http.get(url, { timeout: timeoutMs }, (res) => {
+		// 显式给一个 agent，别让全局 agent 被环境变量代理接管（2026-11-16 实测到的根因）。
+	// Node 在进程启动时就把 HTTP_PROXY/NODE_USE_ENV_PROXY 读走了：之后再补 NO_PROXY、
+	// 甚至删掉这些变量，对已经建好的 globalAgent 都无效 —— 上面那段"补 NO_PROXY"的
+	// 保护因此形同虚设。真实后果：守护对活着的 Hermes/Ollama 探测报 socket hang up，
+	// 每轮误判服务死了、拉一个撞端口的僵尸实例，还把已经就绪的 Ollama 杀掉重启两次。
+	const req = http.get(url, { timeout: timeoutMs, agent: new http.Agent({ keepAlive: false }) }, (res) => {
 			let body = '';
 			res.on('data', (d) => { body += d; if (body.length > 4e6) req.destroy(); });
 			res.on('end', () => {
@@ -195,7 +200,8 @@ async function waitHermesReady(maxMs) {
 /** 探 Ollama。返回 { up, models }；models 数量写进日志，方便看模型还在不在 */
 async function probeOllama() {
 	try {
-		const data = await httpGetJson(OLLAMA_TAGS_URL, 5000);
+		// GPU 正忙时 /api/tags 超过 5 秒很常见，别把它当成服务死了
+		const data = await httpGetJson(OLLAMA_TAGS_URL, 9000);
 		return { up: true, models: (data && data.models || []).length };
 	} catch (err) {
 		return { up: false, models: 0, why: classifyProbeError(err) };
@@ -364,7 +370,7 @@ function ollamaPortOwner() {
  */
 function killStuckOllama() {
 	const pid = ollamaPortOwner();
-	if (!pid) return 0;
+	if (!pid) return { free: true, pid: 0 };
 	log(`[守护] 11434 被 pid ${pid} 占着但不响应，先清掉再重启`);
 	try {
 		// /T 杀整棵进程树：ollama 会派 llama-server 子进程，
@@ -375,7 +381,25 @@ function killStuckOllama() {
 	} catch (err) {
 		log(`[守护] 清理卡死的 Ollama 失败: ${err && err.message}`);
 	}
-	return pid;
+	/*
+	 * 杀完必须确认端口真的空了（2026-11-16）。
+	 *
+	 * 上面那段注释说的"老鼠夹"——每 60s 拉一个、每个都因为抢不到端口秒退、
+	 * 日志刷满——前提是"先杀掉再拉"。但 taskkill 失败时（权限不够、或者
+	 * 占端口的根本不是本用户的进程）代码照样往下走 launchOllama()，
+	 * 于是老鼠夹还是老鼠夹。实测今天 12:44 就有一条
+	 * "清理卡死的 Ollama 失败: Command failed: taskkill /PID 23080 /T /F"，
+	 * 那次侥幸是因为进程已经没了；换成真杀不掉的情况就会开始刷日志。
+	 */
+	for (const wait of [1500, 3500]) {
+		try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait); } catch { /* ignore */ }
+		const still = ollamaPortOwner();
+		if (!still) return { free: true, pid };
+		if (still !== pid) return { free: false, pid: still };
+	}
+	log(`[守护] 11434 仍被 pid ${pid} 占着，清不动。本轮不拉起新 Ollama（抢不到端口只会秒退刷日志）。`
+		+ '请手动处理：退出电脑上的 Ollama 桌面版，或把它的开机自启关掉。');
+	return { free: false, pid };
 }
 
 async function waitOllamaReady(maxMs) {
@@ -419,6 +443,11 @@ async function ensureOllama() {
 					}
 					await new Promise((r) => setTimeout(r, 3000));
 				}
+				// 同上：旧实例没真让出端口就别抢，抢了也是秒退
+				if (ollamaPortOwner()) {
+					log('[守护] 11434 还是没空出来，本轮不切自带 Ollama，下一轮再看');
+					return;
+				}
 				launchOllama();
 				const r = await waitOllamaReady(OLLAMA_READY_WAIT_MS);
 				log(r.ok && r.models > 0
@@ -444,8 +473,23 @@ async function ensureOllama() {
 	const sinceLaunch = Date.now() - ollamaLastLaunch;
 	if (sinceLaunch < OLLAMA_MIN_LAUNCH_GAP_MS) return;
 
+	/*
+	 * 单次探测失败不许动进程（2026-11-16 实测）。
+	 *
+	 * 守护刚重启那一轮，/api/tags 超时了一次，它就把已经"就绪（2 个模型）"
+	 * 的 Ollama 杀掉重启：用户看到的是算力灯先绿后红，下一次分析白等十几秒
+	 * 重新加载模型。真卡死（accept 循环不工作）会连续多轮都不响应，
+	 * 所以要求连续 2 次失败才动进程，单次超时只算"这一轮没看清"。
+	 */
+	if (ollamaFails < 2) return;
+
 	// 端口有人占但不响应 = 卡死，先清干净，否则新实例必然 bind 失败
-	if (ollamaPortOwner()) killStuckOllama();
+	if (ollamaPortOwner()) {
+		const cleared = killStuckOllama();
+		// 清不动就别拉：新实例 bind 不到 11434 会秒退，
+		// 于是变成上面注释里说的那个老鼠夹，每 60s 刷一轮日志。
+		if (!cleared.free) return;
+	}
 
 	ollamaLastLaunch = Date.now();
 	launchOllama();

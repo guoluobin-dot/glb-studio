@@ -92,7 +92,7 @@ Hermes/
 │   ├── copywriting-presets.json  # 话术预设模板
 │   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
 ├── upload/  hits/  live/  temp/  query/
-├── scripts/run-tests.mjs         # 全量单测（375 个，不依赖任何在跑的服务）
+├── scripts/run-tests.mjs         # 全量单测（384 个，不依赖任何在跑的服务）
 └── docs/ARCHITECTURE.md
 ```
 
@@ -600,7 +600,7 @@ del data\hermes.db
 
 ```
 cd GLB\Hermes
-..\node\node.exe scripts\run-tests.mjs        # 全量单测 375 个，不需要任何服务在跑
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 384 个，不需要任何服务在跑
 ```
 
 ## 许可证

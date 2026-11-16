@@ -52,7 +52,7 @@ Hermes/
     temp/                     # 分片中间产物（7 天保留期自动清；逐字稿不在这里）
     query/                    # 待确认问题的文件标记
   output/ -> 实际写在 GLB/output/（finished/ draft/ sentence/ transcripts/ highlights/ clips/）
-  scripts/run-tests.mjs       # 全量单测入口（375 个）
+  scripts/run-tests.mjs       # 全量单测入口（384 个）
   docs/ARCHITECTURE.md        # 本文档
 ```
 

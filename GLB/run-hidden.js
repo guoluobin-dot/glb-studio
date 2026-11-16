@@ -18,6 +18,23 @@
 const { spawn } = require('child_process');
 
 const [cwd, exe, ...rest] = process.argv.slice(2);
+
+
+
+/*
+ * 服务进程一律不带代理环境变量启动。
+ *
+ * Node 在进程启动时就按 HTTP_PROXY + NODE_USE_ENV_PROXY 建好 globalAgent，
+ * 之后再补 NO_PROXY 是无效的（hermes-guard.js 里那段补 NO_PROXY 的保护因此白写）。
+ * 被带代理的终端/工具链启动时，守护会把活着的 Hermes/Ollama 探成死的，
+ * 于是不停拉僵尸实例、还杀掉正常的 Ollama —— 界面上就是状态灯反复红。
+ * 代理该不该给云端用，由守护自己按 config 优先、系统代理兜底去算（proxyEnv()），
+ * 不需要从这里偷渡进去。
+ */
+const childEnv = { ...process.env };
+for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy',
+  'ALL_PROXY', 'all_proxy', 'NODE_USE_ENV_PROXY']) delete childEnv[k];
+childEnv.NO_PROXY = '127.0.0.1,localhost,::1';
 if (!cwd || !exe) {
   console.error('usage: run-hidden.js <cwd> <exe> [args...]');
   process.exit(2);
@@ -28,6 +45,7 @@ try {
     detached: true,
     stdio: 'ignore',
     windowsHide: true,
+    env: childEnv,
   });
   child.unref();
 } catch (err) {
