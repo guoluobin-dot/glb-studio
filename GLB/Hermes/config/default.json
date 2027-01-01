@@ -61,11 +61,11 @@
   },
   "glb": {
     "webhookSecret": "hermes-local-secret",
-    "outputWatchDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/output",
-    "transcriptDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/output/transcripts",
-    "highlightDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/output/highlights",
-    "clipDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/output/clips",
-    "exePath": "E:/GLB-Studio-绿色全家桶-16GB/GLB/GLB/GLB Studio.exe",
+    "outputWatchDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output",
+    "transcriptDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output/transcripts",
+    "highlightDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output/highlights",
+    "clipDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output/clips",
+    "exePath": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/GLB/GLB Studio.exe",
     "userDataDirs": []
   },
   "memory": {
@@ -95,16 +95,16 @@
     }
   },
   "upload": {
-    "hitsDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/Hermes/upload/hits",
-    "liveDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/Hermes/upload/live",
-    "tempDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/Hermes/upload/temp",
+    "hitsDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/Hermes/upload/hits",
+    "liveDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/Hermes/upload/live",
+    "tempDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/Hermes/upload/temp",
     "retentionDays": 7,
     "maxFileBytes": 8589934592,
     "maxTotalBytes": 53687091200
   },
   "output": {
-    "finishedDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/output/finished",
-    "draftDir": "E:/GLB-Studio-绿色全家桶-16GB/GLB/output/draft"
+    "finishedDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output/finished",
+    "draftDir": "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output/draft"
   },
   "analyzer": {
     "ffmpegPath": "",
@@ -187,7 +187,7 @@
   "security": {
     "extraAllowedDirs": [
       "E:/",
-      "E:/GLB-Studio-绿色全家桶-16GB"
+      "E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本"
     ]
   }
 }

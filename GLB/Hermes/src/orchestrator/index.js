@@ -2367,7 +2367,7 @@ this.app.post('/pipeline/set-selection', this.requireWriteAuth, async (req, res)
         const removedFiles = [];
         if (withFiles) {
           const outRoot = String(this.config.output?.dir || this.config.output?.finishedDir || '').replace(/\\/g, '/');
-          const dirs = [String(p.output_path || '').replace(/\\/g, '/'), `E:/GLB-Studio-绿色全家桶-16GB/GLB/output/draft/project_${id}`];
+          const dirs = [String(p.output_path || '').replace(/\\/g, '/'), `E:/GLB知识博主直播切片知识库自动剪辑工具0.1版本/GLB/output/draft/project_${id}`];
           for (const d of dirs) {
             if (!d || !existsSync(d)) continue;
             if (outRoot && !d.startsWith(outRoot.replace(/\/$/, '')) && !d.includes('/output/')) {

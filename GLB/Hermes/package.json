@@ -1,7 +1,7 @@
 {
   "name": "glb-hermes",
-  "version": "1.0.0",
-  "description": "Hermes — GLB Studio 的本地算法层（转写、爆点分析、成片渲染、爆款记忆）",
+  "version": "0.1.0",
+  "description": "Hermes — GLB知识博主直播切片知识库自动剪辑工具0.1版本 的本地算法层（转写、爆点分析、成片渲染、爆款记忆）",
   "author": "郭洛斌",
   "license": "AGPL-3.0",
   "private": true,

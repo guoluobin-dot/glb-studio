@@ -84,7 +84,7 @@ export function loadSherpaSync() {
  * sherpa 语音模型的候选根目录。
  *
  * 2026-10-10 修：原来只认 `%APPDATA%\GLB\models` 一条路。
- * 全家桶挪盘/改目录后（这台机器就是 D:\GLB → E:\GLB-Studio-绿色全家桶-16GB），
+ * 全家桶挪盘/改目录后（这台机器就是 D:\GLB → E:\GLB知识博主直播切片知识库自动剪辑工具0.1版本），
  * GLB 的用户数据目录跟着搬到了 <bundle>\GLBUserData\models，
  * 而 %APPDATA% 下那条根本没生成 —— 于是 findModelDir 返回 null、
  * getSherpaStatus().available=false、每条素材的转写都直接 unavailable。
