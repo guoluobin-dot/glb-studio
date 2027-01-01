@@ -112,7 +112,11 @@ export class UserQuery {
       // JS new Date("… …") 会按本地时区解析（北京 +8h），导致“刚创建就超时 8 小时”。
       // 补 'Z' 按 UTC 解析，还原真实创建时间。
       const createdAt = Date.parse(String(q.created_at).replace(' ', 'T') + 'Z');
-      if (Number.isFinite(createdAt) && now - createdAt > AUTO_TIMEOUT_MS) {
+      // 2026-12-30：超时改读 config.clipper.autoConfirmTimeoutMs（以前写死 30 分钟，配置不生效）
+      const timeoutMs = Number(this.config?.clipper?.autoConfirmTimeoutMs) > 0
+        ? Number(this.config.clipper.autoConfirmTimeoutMs)
+        : AUTO_TIMEOUT_MS;
+      if (Number.isFinite(createdAt) && now - createdAt > timeoutMs) {
         // 2026-09-24 改：以前直接选 options[0]（通常是 'Yes'/'保留'），等于超时后自动替用户
         // 拍板做了最激进的选择，用户回到看板只看到一句"已自动通过"。改成优先选保守项。
         const options = this._safeParse(q.options);

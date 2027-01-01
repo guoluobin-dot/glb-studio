@@ -4,10 +4,13 @@
     "host": "127.0.0.1"
   },
   "ollama": {
-    "baseUrl": "http://127.0.0.1:11434/v1",
-    "chatModel": "qwen3:8b-chat",
+    "_commentLocModel": "本地模型由 LocModel 托管：模型存放/显存-内存自动分层/引擎参数都归 LocModel，这里走它的 OpenAI 兼容 API（端口 8686）。apiMode=openai 表示走 OpenAI 兼容协议而不是 Ollama 原生 /api/*",
+    "baseUrl": "http://127.0.0.1:8686/v1",
+    "apiMode": "openai",
+    "enableThinking": true,
+    "chatModel": "gemma-4-e4b",
     "lightModel": null,
-    "visionModel": "qwen2.5vl:7b",
+    "visionModel": "gemma-4-e4b",
     "embeddingModel": "",
     "timeout": 600000,
     "temperature": 0.7,
@@ -43,6 +46,7 @@
     "maxConcurrentLlm": 1,
     "lightCtx": 8192,
     "heavyCtx": 8192,
+    "llmCandidateLimit": 36,
     "visionCtx": 4096,
     "segmentChunkSeconds": 240,
     "matchBatchSize": 20,
@@ -51,6 +55,7 @@
     "llmMaxOutputTokensLocal": 2400,
     "llmTimeoutMs": 600000,
     "prescreen": true,
+    "chunkConcurrency": 3,
     "prescreenMinChars": 260,
     "prescreenMinDensity": 1.6
   },
@@ -71,7 +76,7 @@
   },
   "copywriting": {
     "presetPath": "data/copywriting-presets.json",
-    "extractionModel": "qwen3:8b-chat",
+    "extractionModel": "gemma-4-e4b",
     "maxHooksPerVideo": 5,
     "maxCTAsPerVideo": 3
   },
@@ -124,7 +129,7 @@
       "_comment6": "单场上限（分钟），0=不限。防手滑把整个库送上去烧钱",
       "maxMinutesPerRun": 0,
       "_comment7": "before-local=先云端失败再本地；after-local=先本地",
-      "priority": "before-local",
+      "priority": "after-local",
       "fallbackToLocal": true,
       "inherit": false,
       "timeoutMs": 300000,

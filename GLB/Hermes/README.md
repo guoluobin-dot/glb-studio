@@ -92,7 +92,7 @@ Hermes/
 │   ├── copywriting-presets.json  # 话术预设模板
 │   ├── guard.log / crash.log     # 守护动作 / 崩溃留痕（超 1MB 轮转 crash.log.old）
 ├── upload/  hits/  live/  temp/  query/
-├── scripts/run-tests.mjs         # 全量单测（384 个，不依赖任何在跑的服务）
+├── scripts/run-tests.mjs         # 全量单测（416 个，不依赖任何在跑的服务）
 └── docs/ARCHITECTURE.md
 ```
 
@@ -280,6 +280,21 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
 
 随着处理的视频增多，Hermes 会越来越贴合你的个人话术风格。默认没有向量嵌入（`ollama.embeddingModel` 为空即关闭），检索按类型 + 关键词匹配。
 
+### 审片自动学习闭环（2027-01-01）
+
+你在桌面端审阅台保存的删句 / 留句 / 改标题，不只是记一笔 —— 它们会回流成挑选和起名的依据：
+
+1. **写入幂等**：`POST /memory/edit-records` 对「同老师 + 同直播 + 同类型 + 同文本 + 同旧标题 + 同时间轴」的样本去重（批内也去重），同一场审片反复保存不再堆积；回执 `written / skipped / relearning`，日志 `[EditRecords] … 跳过重复 N 条`。
+2. **去重视图**：档案 / 统计 / 提示词一律读 `review_edits_dedup`（每组取最早一条），历史重复在清理前也按去重后口径统计。
+3. **后台重学**：有新样本时去抖 2.5 秒重学风格手册（`style_guides`），审片语料进入 `EXTRACT / MERGE` 与手册正文，并记下 `editSampleCount / editMaxId`；全是重复则不重学。指纹改为 `COUNT + MAX(id)`，重复保存不再让手册无谓过期。
+4. **挑选与起名消费**：
+   - `/highlight/rerank` 打分注入 `editPrefs` —— 你删过的开头（句首）与删过的句子（共享 4~6 字片段）扣 2 分，你明确保留过的句子（共享 ≥8 字片段）加 1 分；只改分数、不删句，不传偏好时与旧实现逐位一致；
+   - free 模式挑选 prompt 附「从你的审片里学到的偏好」块；`renameMemoryPicksWithLlm` 附「你亲手改过的标题（AI 原题 → 你改成）」并进缓存键。
+5. **台账**：`learning_events` 表记 `edit_saved / style_relearn / edit_applied / compact` 等事件；`GET /api/learning/status` 汇总为 `never / pending / learning / learned / stale`。
+6. **重复样本清理**：`POST /api/learning/compact` 默认只预览；带 `confirm:true` 才删，删前逐行备份到 `review_edits_dedupe_backup`（`orig_id / kept_id / 原字段`），删后自动重学一次。
+
+桌面端右下角「🧠 自动学习」胶囊（2027-01-01 补丁：`app.asar` 内 `out/main`、`out/preload` 与渲染 bundle 末尾）与 Hermes 看板顶栏 /「🧠 自动学习」卡片读的是同一份 `/api/learning/status`。
+
 ## 七、API 接口文档
 
 **鉴权**：服务只绑 `127.0.0.1`。本机同源/回环调用（看板、GLB Studio、`curl`）免密钥放行；
@@ -346,7 +361,10 @@ GLB 每次"AI 找爆点"都会读本机 `review-memory.json`。Hermes 每小时�
 | GET/POST/DELETE | `/memory/hotwords` | 热词表（转写纠错用） |
 | GET | `/memory/hotword-suggestions` | 措辞体检的建议（`?videoPath=` 必填，`&refresh=1` 强制重扫） |
 | POST | `/memory/hotword-suggestions/scan` · `/accept` · `/dismiss` | 重扫 / 采纳成规则 / 标记"不是错" |
-| GET | `/memory/edit-archives` * / POST `/memory/edit-records` | 你的剪辑改动回流成学习样本 |
+| GET | `/memory/edit-archives` * / POST `/memory/edit-records` | 你的剪辑改动回流成学习样本（写入幂等去重，回执 `written/skipped/relearning`） |
+| GET | `/api/learning/status` * | 自动学习状态：样本（去重后 / 重复 / 待学）、风格手册、`learning.state`、最近学习事件 |
+| POST | `/api/learning/relearn` | 立即重学风格手册（同步调大模型，约 20~40 秒） |
+| POST | `/api/learning/compact` | 清理历史重复审片样本：**默认只预览**；`confirm:true` 才先逐行备份到 `review_edits_dedupe_backup` 再删，删后自动重学 |
 | POST | `/openings/mine` | 从素材里挖开头钩子候选 |
 | POST | `/pipeline/bridge-sync` | 记忆桥手动双向同步（每小时自动跑一次） |
 | POST | `/projects/:id/retitle` | 给已有工程按爆款记忆重起标题（只改 title，时间轴/cuts 不碰） |
@@ -600,7 +618,7 @@ del data\hermes.db
 
 ```
 cd GLB\Hermes
-..\node\node.exe scripts\run-tests.mjs        # 全量单测 384 个，不需要任何服务在跑
+..\node\node.exe scripts\run-tests.mjs        # 全量单测 416 个，不需要任何服务在跑
 ```
 
 ## 许可证

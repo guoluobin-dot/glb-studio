@@ -899,7 +899,11 @@ export class IdleScheduler {
         let feedback = [];
         try { feedback = (this.orchestrator.store.getReviewLessons?.() || []).slice(-8).map(l => l.text || l); }
         catch { /* ignore */ }
-        const result = await this.orchestrator.clipper.createProject(live.id, { feedback, visionReview: false });
+        // 2026-12-30：不再硬传 visionReview:false。旧理由是「避免每单倒腾 6GB 显存」——
+        // 那是独立视觉模型(qwen2.5vl:7b)时代的事；现在 LocModel 的 gemma-4-e4b 文本/视觉同一个
+        // 已加载实例，看图只是一次 0.3s 的调用。视觉复看改由 config.clipper.visionReview 控制
+        //（默认 true；极老机器/纯文本模型想关掉，在 config 里设 false 即可）。
+        const result = await this.orchestrator.clipper.createProject(live.id, { feedback });
         console.log(`[Scheduler] Clip project created: ${result.projectId}, ${result.segments?.length || 0} segments, ${result.pendingQueries?.length || 0} queries`);
 
         // If no pending queries, proceed to clipping immediately
@@ -928,7 +932,7 @@ export class IdleScheduler {
         this._noteFail(`clip:${live.id}`);
         console.error(
           `[Scheduler] Clip project failed for live ${live.id}（已计入退避，`
-          + `连续失败 ${this._failStrikes.get(`clip:${live.id}`) || 1} 次）:`,
+          + `连续失败 ${this._failStrikes.get(`clip:${live.id}`)?.n || 1} 次）:`,
           err.message
         );
       } finally {

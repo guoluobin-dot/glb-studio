@@ -603,6 +603,47 @@ export class MemoryStore {
       -- 学习样本查询：按 IP 老师 + 类型取避雷词/正样本，按场次回溯
       CREATE INDEX IF NOT EXISTS idx_review_edits_coll ON review_edits(collection, kind);
       CREATE INDEX IF NOT EXISTS idx_review_edits_project ON review_edits(clip_project_id);
+
+      /*
+       * 自动学习台账（2027-01-01）
+       *
+       * 以前"学了没有"只能靠翻日志：保存审片 → 写 review_edits → 重学手册，
+       * 每一步都不留痕迹，桌面端也没有任何地方能查。用户只能问"它到底学没学"。
+       * 这张表把每一次学习动作（写样本 / 重学手册 / 挑选时应用了偏好 / 手动重学 /
+       * 清理重复样本 / 失败）都记成一条可读的事件，状态接口和 UI 胶囊都读它。
+       *
+       * type:   edit_saved / style_relearn / edit_applied / relearn_manual / compact / error
+       * status: ok / running / failed / skipped
+       */
+      CREATE TABLE IF NOT EXISTS learning_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        collection TEXT,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'ok',
+        summary TEXT,
+        detail TEXT,
+        created_at TEXT DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_learning_events_coll ON learning_events(collection, id);
+
+      /*
+       * 去重视图：同一位老师、同一场直播、同一种编辑类型、同一段文字/时间轴
+       * 只算一条样本。
+       *
+       * 为什么用视图而不是只在写入时去重：
+       * 历史库里已经被桌面端重复写进了 3 份（2026-12-30 ~ 2027-01-01），
+       * 用户确认清理之前，档案统计、避雷开头计数、标题改写条数仍应如实按"去重后"展示，
+       * 否则界面上的"已学 N 条"永远是被放大的假数字。清理（dedupeReviewEdits）之后
+       * 视图结果不变，读写两条路径都不受影响。
+       */
+      CREATE VIEW IF NOT EXISTS review_edits_dedup AS
+      SELECT * FROM review_edits
+      WHERE id IN (
+        SELECT MIN(id) FROM review_edits
+        GROUP BY COALESCE(collection, ''), COALESCE(live_video_id, -1), kind,
+                 COALESCE(text, ''), COALESCE(theme_name, ''), COALESCE(role, ''),
+                 COALESCE(start_ms, -1), COALESCE(end_ms, -1)
+      );
       -- collection 索引见构造器里的 _ensureCollectionIndexes()：
       -- 那几个列/表此刻还不存在（ALTER 补列 + hotwords 建表都在后面），放这里会报错。
 
@@ -2331,6 +2372,9 @@ return stmt.run({
    */
   addReviewEdits(rows) {
     const list = (rows || []).filter((r) => r && r.kind && (r.text || r.themeName));
+    // 写入结果顺手挂在实例上（written / skipped / received），
+    // 端点据此回执"+新增几条、跳过几条重复"，不用改所有调用方的返回值类型。
+    this.lastEditWriteStats = { written: 0, skipped: 0, received: list.length };
     if (!list.length) return 0;
     const stmt = this.db.prepare(`
       INSERT INTO review_edits
@@ -2340,10 +2384,31 @@ return stmt.run({
         (@clipProjectId, @liveVideoId, @collection, @kind, @segmentId, @role, @themeName,
          @text, @charFrom, @charTo, @startMs, @endMs, @score, @reason, @by)
     `);
+    /*
+     * 幂等判据（2027-01-01，修"每保存一次整段稿就再写一份"的重复堆积）：
+     *   同一老师 + 同一场直播 + 同一类型 + 同一文字 + 同一旧标题(theme_name) + 同一 role + 同一时间轴
+     * 视为同一条样本，已存在就跳过（批内也去重，不靠 UNIQUE 索引 —— 老库里已有重复，建唯一索引会失败）。
+     *
+     * 桌面端审阅台每次点保存都会把整段逐句稿（几十条 keep/cut + 标题改动）全量发过来，
+     * 同一场直播审三次就是三份，样本数、避雷开头计数、stage 门槛全被放大 3 倍。
+     */
+    const dupStmt = this.db.prepare(`
+      SELECT id FROM review_edits
+      WHERE collection IS @collection
+        AND live_video_id IS @liveVideoId
+        AND kind = @kind
+        AND COALESCE(text, '') = COALESCE(@text, '')
+        AND COALESCE(theme_name, '') = COALESCE(@themeName, '')
+        AND COALESCE(role, '') = COALESCE(@role, '')
+        AND COALESCE(start_ms, -1) = COALESCE(@startMs, -1)
+        AND COALESCE(end_ms, -1) = COALESCE(@endMs, -1)
+      LIMIT 1
+    `);
     const run = this.db.transaction((items) => {
       let n = 0;
+      let skipped = 0;
       for (const r of items) {
-        stmt.run({
+        const params = {
           clipProjectId: r.clipProjectId ?? null,
           liveVideoId: r.liveVideoId ?? null,
           collection: r.collection ?? null,
@@ -2360,9 +2425,12 @@ return stmt.run({
           reason: r.reason ?? null,
           // 默认 'edited'（用户主动框选）；段落级是 'picked'（勾选框打勾）
           by: r.by || 'edited'
-        });
+        };
+        if (dupStmt.get(params)) { skipped++; continue; }
+        stmt.run(params);
         n++;
       }
+      this.lastEditWriteStats = { written: n, skipped, received: items.length };
       return n;
     });
     return run(list);
@@ -2377,7 +2445,7 @@ return stmt.run({
   getReviewEdits(collection = undefined, limit = 300) {
     const col = this._resolveCollection(collection);
     return this.db.prepare(`
-      SELECT * FROM review_edits
+      SELECT * FROM review_edits_dedup
       WHERE (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       ORDER BY id DESC
       LIMIT @limit
@@ -2391,7 +2459,7 @@ return stmt.run({
   getReviewEditsByKind(kind, collection = undefined, limit = 200) {
     const col = this._resolveCollection(collection);
     return this.db.prepare(`
-      SELECT * FROM review_edits
+      SELECT * FROM review_edits_dedup
       WHERE kind = @kind AND (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       ORDER BY id DESC
       LIMIT @limit
@@ -2657,14 +2725,14 @@ const name = this._normCollection(collection);
      * null 让调用方能明确区分"没数据"和"数据很少"。
      */
     const probe = this.db.prepare(
-      'SELECT COUNT(*) AS n FROM review_edits WHERE collection = ?'
+      'SELECT COUNT(*) AS n FROM review_edits_dedup WHERE collection = ?'
     ).get(name);
     if (!probe?.n) return null;
 
     const summary = this.getEditStyleSummary(name);
   const cuts = this.db.prepare(`
     SELECT text, COUNT(*) AS n, MAX(created_at) AS last_at
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE kind = 'cut' AND collection = ? AND text IS NOT NULL AND LENGTH(text) >= 4
     GROUP BY text
     ORDER BY n DESC, last_at DESC
@@ -2673,7 +2741,7 @@ const name = this._normCollection(collection);
 
   const keeps = this.db.prepare(`
     SELECT text, role, theme_name, COUNT(*) AS n
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE kind = 'keep' AND collection = ? AND text IS NOT NULL AND LENGTH(text) >= 8
     GROUP BY substr(text, 1, 40)
     ORDER BY n DESC
@@ -2685,7 +2753,7 @@ const name = this._normCollection(collection);
            ROUND(AVG(score), 3) AS avg_score,
            ROUND(AVG(end_ms - start_ms) / 1000.0, 1) AS avg_sec,
            MAX(created_at) AS last_at
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE kind = 'segment' AND collection = ?
     GROUP BY COALESCE(role, 'body'), COALESCE(theme_name, '')
     ORDER BY n DESC, avg_score DESC
@@ -2701,7 +2769,7 @@ const name = this._normCollection(collection);
   const roleOrder = this.db.prepare(`
     SELECT COALESCE(role, 'body') AS role, COUNT(*) AS n,
            ROUND(AVG(score), 3) AS avg_score
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE kind = 'segment' AND collection = ?
     GROUP BY COALESCE(role, 'body')
     ORDER BY avg_score DESC, n DESC
@@ -2709,7 +2777,7 @@ const name = this._normCollection(collection);
 
   const hookThemes = this.db.prepare(`
     SELECT theme_name, COUNT(*) AS n, ROUND(AVG(score), 3) AS avg_score
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE kind = 'segment' AND collection = ? AND role = 'hook' AND theme_name IS NOT NULL
     GROUP BY theme_name
     ORDER BY n DESC, avg_score DESC
@@ -2730,7 +2798,7 @@ const name = this._normCollection(collection);
    */
   const titleEdits = this.db.prepare(`
     SELECT text AS newTitle, theme_name AS oldTitle, reason, created_at
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE kind = 'title' AND collection = ? AND text IS NOT NULL
     ORDER BY id DESC
     LIMIT ?
@@ -2776,7 +2844,7 @@ listEditArchives() {
            SUM(CASE WHEN kind = 'keep' THEN 1 ELSE 0 END) AS keeps,
            SUM(CASE WHEN kind = 'segment' THEN 1 ELSE 0 END) AS segments,
            MAX(created_at) AS last_at
-    FROM review_edits
+    FROM review_edits_dedup
     WHERE collection IS NOT NULL AND collection <> ''
     GROUP BY collection
     ORDER BY last_at DESC
@@ -2795,7 +2863,7 @@ getEditStyleSummary(collection = undefined) {
     const base = { collection: col, cuts: 0, keeps: 0, segments: 0, cutChars: 0, keepChars: 0 };
     const q = (kind) => this.db.prepare(`
       SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(text)),0) AS chars
-      FROM review_edits
+      FROM review_edits_dedup
       WHERE kind = @kind AND (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
     `).get({ kind, col: col || null });
     const c = q('cut');
@@ -2825,13 +2893,135 @@ getEditStyleSummary(collection = undefined) {
     const col = this._resolveCollection(collection);
     return this.db.prepare(`
       SELECT substr(text, 1, 6) AS opening, COUNT(*) AS n
-      FROM review_edits
+      FROM review_edits_dedup
       WHERE kind = 'cut' AND text IS NOT NULL AND length(text) >= 4
         AND (collection IS NULL OR (@col IS NOT NULL AND collection = @col))
       GROUP BY opening
       ORDER BY n DESC
       LIMIT @limit
     `).all({ col: col || null, limit });
+  }
+
+  // ──────────────────────────────────────────────
+  // 自动学习：重复样本统计 / 可逆清理 / 学习事件台账（2027-01-01）
+  // ──────────────────────────────────────────────
+
+  /** 重复样本统计（只读，不改库）：total 原始行数 / unique 去重后样本数 / duplicates 多出来的行数 */
+  countDuplicateReviewEdits(collection = undefined) {
+    const col = collection === undefined ? undefined : this._normCollection(collection);
+    const where = col ? 'WHERE collection = @col' : '';
+    const row = this.db.prepare(`
+      SELECT COUNT(*) AS total, COUNT(DISTINCT k) AS uniq FROM (
+        SELECT COALESCE(collection, '') || '|' || COALESCE(live_video_id, '') || '|' || kind || '|'
+             || COALESCE(text, '') || '|' || COALESCE(theme_name, '') || '|' || COALESCE(role, '') || '|'
+             || COALESCE(start_ms, '') || '|' || COALESCE(end_ms, '') AS k
+        FROM review_edits ${where}
+      )
+    `).get(col ? { col } : {});
+    const total = Number(row?.total) || 0;
+    const unique = Number(row?.uniq) || 0;
+    return { total, unique, duplicates: Math.max(0, total - unique) };
+  }
+
+  /**
+   * 清理历史重复样本（幂等判据与 addReviewEdits 一致：同老师/同直播/同类型/同文字/同旧标题/同 role/同时间轴）。
+   *
+   * 安全设计：
+   *   - 默认 dryRun=true，只报告会删几条、涉及几组，不动数据；
+   *   - 真删之前必须显式 dryRun:false，且被删的每一行先原样备进 review_edits_dedupe_backup
+   *     （orig_id + kept_id + 全部原字段 + backup_at），要恢复随时能 INSERT 回去；
+   *   - 每组只留 id 最小的那一条（最早写进来的原始样本）。
+   */
+  dedupeReviewEdits({ collection = undefined, dryRun = true } = {}) {
+    const col = collection === undefined ? undefined : this._normCollection(collection);
+    const where = col ? 'WHERE collection = @col' : '';
+    const groups = this.db.prepare(`
+      SELECT MIN(id) AS keepId, COUNT(*) AS n, GROUP_CONCAT(id) AS ids
+      FROM review_edits ${where}
+      GROUP BY COALESCE(collection, ''), COALESCE(live_video_id, -1), kind,
+               COALESCE(text, ''), COALESCE(theme_name, ''), COALESCE(role, ''),
+               COALESCE(start_ms, -1), COALESCE(end_ms, -1)
+      HAVING COUNT(*) > 1
+    `).all(col ? { col } : {});
+    const remove = [];
+    for (const g of groups) {
+      const ids = String(g.ids || '').split(',').map(Number).filter((x) => Number.isFinite(x) && x > 0);
+      for (const id of ids) if (id !== g.keepId) remove.push({ id, keepId: g.keepId });
+    }
+    const result = { removed: remove.length, groups: groups.length, dryRun: dryRun !== false, backupTable: null, keptIds: groups.map((g) => g.keepId) };
+    if (dryRun !== false || !remove.length) return result;
+    const tx = this.db.transaction(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS review_edits_dedupe_backup (
+          backup_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          orig_id INTEGER,
+          kept_id INTEGER,
+          backup_at TEXT DEFAULT (datetime('now')),
+          clip_project_id INTEGER, live_video_id INTEGER, collection TEXT, kind TEXT, segment_id INTEGER,
+          role TEXT, theme_name TEXT, text TEXT, char_from INTEGER, char_to INTEGER,
+          start_ms INTEGER, end_ms INTEGER, score REAL, reason TEXT, by TEXT, created_at TEXT
+        )
+      `);
+      const getRow = this.db.prepare('SELECT * FROM review_edits WHERE id = ?');
+      const ins = this.db.prepare(`
+        INSERT INTO review_edits_dedupe_backup
+          (orig_id, kept_id, clip_project_id, live_video_id, collection, kind, segment_id, role, theme_name,
+           text, char_from, char_to, start_ms, end_ms, score, reason, by, created_at)
+        VALUES
+          (@origId, @keptId, @clipProjectId, @liveVideoId, @collection, @kind, @segmentId, @role, @themeName,
+           @text, @charFrom, @charTo, @startMs, @endMs, @score, @reason, @by, @createdAt)
+      `);
+      const del = this.db.prepare('DELETE FROM review_edits WHERE id = ?');
+      let removed = 0;
+      for (const { id, keepId } of remove) {
+        const row = getRow.get(id);
+        if (!row) continue;
+        ins.run({
+          origId: row.id, keptId: keepId,
+          clipProjectId: row.clip_project_id ?? null, liveVideoId: row.live_video_id ?? null,
+          collection: row.collection ?? null, kind: row.kind, segmentId: row.segment_id ?? null,
+          role: row.role ?? null, themeName: row.theme_name ?? null, text: row.text ?? null,
+          charFrom: row.char_from ?? null, charTo: row.char_to ?? null,
+          startMs: row.start_ms ?? null, endMs: row.end_ms ?? null, score: row.score ?? null,
+          reason: row.reason ?? null, by: row.by ?? null, createdAt: row.created_at ?? null
+        });
+        del.run(id);
+        removed++;
+      }
+      return removed;
+    });
+    result.removed = tx();
+    result.backupTable = 'review_edits_dedupe_backup';
+    return result;
+  }
+
+  /** 记一条自动学习事件（台账）。失败只告警不抛 —— 学习轨迹不能反过来拖垮主流程。 */
+  logLearningEvent({ collection = null, type, status = 'ok', summary = '', detail = null } = {}) {
+    try {
+      const d = detail == null ? null : (typeof detail === 'string' ? detail : JSON.stringify(detail));
+      const info = this.db.prepare(
+        'INSERT INTO learning_events (collection, type, status, summary, detail) VALUES (?,?,?,?,?)'
+      ).run(collection || null, String(type || 'unknown'), String(status || 'ok'), String(summary || '').slice(0, 500), d == null ? null : String(d).slice(0, 4000));
+      return Number(info.lastInsertRowid) || 0;
+    } catch (e) {
+      console.warn('[Learning] 记学习事件失败:', e.message);
+      return 0;
+    }
+  }
+
+  /** 最近的学习事件；collection 省略 = 全部，null = 通用事件 */
+  listLearningEvents({ collection = undefined, limit = 20 } = {}) {
+    const lim = Math.max(1, Math.min(200, Number(limit) || 20));
+    try {
+      if (collection === undefined) {
+        return this.db.prepare('SELECT * FROM learning_events ORDER BY id DESC LIMIT ?').all(lim);
+      }
+      const col = this._normCollection(collection);
+      if (!col) return this.db.prepare('SELECT * FROM learning_events WHERE collection IS NULL ORDER BY id DESC LIMIT ?').all(lim);
+      return this.db.prepare('SELECT * FROM learning_events WHERE collection IS NULL OR collection = ? ORDER BY id DESC LIMIT ?').all(col, lim);
+    } catch {
+      return [];
+    }
   }
 
   /**

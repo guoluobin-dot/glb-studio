@@ -42,6 +42,159 @@ export class OllamaClient {
     // 空模型名 = 本机没装专用 embedding 模型，直接降级（不再每次进程启动白撞一次 501）；
     // qwen 系列是生成模型，调 /api/embed 必 501，同样直接降级
     this._embeddingsUnsupported = !em || /^(qwen3|qwen2)/i.test(em);
+    // LocModel（本机模型管理器）OpenAI 兼容模式。
+    // 模型目录、显存/内存自动分层、上下文与引擎参数全部由 LocModel 负责，
+    // Hermes 只调它暴露的 OpenAI 兼容接口（默认 http://127.0.0.1:8686/v1）。
+    // 识别方式：显式配置 ollama.apiMode=openai，或 baseUrl 指向 LocModel 的端口 8686。
+    this.apiMode = String(cfg.ollama.apiMode || '').toLowerCase();
+    this.locModel = this.apiMode === 'openai' || this.apiMode === 'locmodel' || /:8686(?:\/|$)/.test(String(this.baseUrl || ''));
+    this._locModelId = null;
+    this._locModelAt = 0;
+    // 本地大模型思考模式：false(默认)=直接回答最快；true=先输出思考链再回答（复杂判断更稳但慢很多）
+    this.enableThinking = cfg.ollama.enableThinking === true;
+  }
+
+  /** 当前本地模型名（LocModel 模式下取它实际加载的模型 id） */
+  get model() {
+    return (this.locModel && this._locModelId) || this.chatModel;
+  }
+
+  /**
+   * LocModel 当前加载的模型 id。
+   * LocModel 同一时刻只跑一个模型（显存/内存自动分层），模型名是 GGUF 绝对路径；
+   * 用户在 LocModel 里换模型后这里会自动跟着变，所以配置里的 chatModel 只是兜底展示名。
+   */
+  async _resolveLocModelId() {
+    if (this._locModelId && Date.now() - this._locModelAt < 15000) return this._locModelId;
+    try {
+      const res = await fetch(`${this.baseUrl}/models`, { signal: AbortSignal.timeout(3000) });
+      if (res.ok) {
+        const data = await res.json();
+        const id = data?.data?.[0]?.id;
+        if (id) {
+          this._locModelId = id;
+          this._locModelAt = Date.now();
+          return id;
+        }
+      }
+    } catch { /* 服务没起或还没加载模型：退回配置里的模型名 */ }
+    return this._locModelId || this.chatModel;
+  }
+
+  /** Ollama 风格消息（content + images 数组）→ OpenAI 多模态 content 数组 */
+  _toOpenAiMessages(messages) {
+    return (messages || []).map((m) => {
+      if (!m || !Array.isArray(m.images) || m.images.length === 0) return m;
+      const parts = [];
+      if (m.content) parts.push({ type: 'text', text: String(m.content) });
+      for (const img of m.images) {
+        const s = String(img || '');
+        parts.push({ type: 'image_url', image_url: { url: s.startsWith('data:') ? s : `data:image/jpeg;base64,${s}` } });
+      }
+      return { role: m.role, content: parts };
+    });
+  }
+
+  /** LocModel 的 OpenAI 兼容聊天请求 */
+  async _locModelChat(messages, options = {}) {
+    const model = options.model || await this._resolveLocModelId();
+    // 思考开关（2026-12-30 重做）：
+    //   - 显式 options.think 优先（选段决策会传 true/false）；
+    //   - 否则只有非 JSON 的自由文本跟随「思考模式」面板开关；
+    //   - parseJson 的结构化调用默认直出——思考链会先吃掉 max_tokens，实测主题匹配
+    //     think=on 时 20 段覆盖 0 段（JSON 全废），必须直出。
+    const parseJson = options.parseJson === true;
+    const wantThink = options.think === true ? true : (options.think === false ? false : (!parseJson && this.enableThinking));
+    const oneShot = async (think) => {
+      const body = {
+        model,
+        messages: this._toOpenAiMessages(messages),
+        stream: false,
+        temperature: options.temperature ?? this.temperature,
+        max_tokens: options.maxTokens ?? this.maxTokens,
+        chat_template_kwargs: { enable_thinking: !!think }
+      };
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), options.timeout || this.timeout);
+      const onExternalAbort = () => { try { controller.abort(); } catch { /* ignore */ } };
+      if (options.signal) {
+        if (options.signal.aborted) controller.abort();
+        else options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+      const detach = () => { if (options.signal) options.signal.removeEventListener('abort', onExternalAbort); };
+      try {
+        const res = await fetch(`${this.baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        if (!res.ok) {
+          const errText = await res.text();
+          throw new Error(`LocModel chat error ${res.status}: ${String(errText).slice(0, 300)}`);
+        }
+        const data = await res.json();
+        const msg = data?.choices?.[0]?.message || {};
+        // 思考开着时：正文在 content、思考链在 reasoning_content。
+        // 只取 content——以前用 reasoning_content 兜底，思考把预算耗尽时会把整段
+        // "Here's a thinking process..." 当答案吐给上层（小 maxTokens 的探测必踩）。
+        return String(msg.content || '');
+      } finally {
+        clearTimeout(timeoutId);
+        detach();
+      }
+    };
+    const content = await oneShot(wantThink);
+    if (content.trim() || !wantThink) return content;
+    // 思考把 max_tokens 吃光、正文为空 → 自动退回直出重试一次，别让上层拿到空串
+    return await oneShot(false);
+  }
+
+  /** LocModel 的 OpenAI 兼容视觉请求 */
+  async _locModelDescribe(images, prompt, options = {}) {
+    const model = await this._resolveLocModelId();
+    const content = [{ type: 'text', text: String(prompt || '') }];
+    for (const img of images || []) {
+      const s = String(img || '');
+      content.push({ type: 'image_url', image_url: { url: s.startsWith('data:') ? s : `data:image/jpeg;base64,${s}` } });
+    }
+    const body = {
+      model,
+      messages: [{ role: 'user', content }],
+      stream: false,
+      temperature: options.temperature ?? 0.2,
+      max_tokens: options.maxTokens ?? 1024,
+      // 视觉描述固定直出：思考链对看图打分无用，还会挤占 content
+      chat_template_kwargs: { enable_thinking: false }
+    };
+    const run = async (signal) => {
+      const res = await fetch(`${this.baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return data?.choices?.[0]?.message?.content || null;
+    };
+    if (!options.signal) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), options.timeout || this.timeout);
+      try { return await run(controller.signal); } catch { return null; } finally { clearTimeout(timeoutId); }
+    }
+    const ctl = new AbortController();
+    const onAbort = () => { try { ctl.abort(); } catch { /* ignore */ } };
+    const t2 = setTimeout(() => ctl.abort(), options.timeout || this.timeout);
+    if (options.signal.aborted) ctl.abort();
+    else options.signal.addEventListener('abort', onAbort, { once: true });
+    try { return await run(ctl.signal); } catch (err) {
+      if (options.signal.aborted) throw err;
+      return null;
+    } finally {
+      clearTimeout(t2);
+      options.signal.removeEventListener('abort', onAbort);
+    }
   }
 
   /** 更新可用模型列表（health() 成功后调用，路由轻任务用） */
@@ -74,6 +227,7 @@ export class OllamaClient {
 
   /** 视觉理解：看图说话（关键帧描述/封面设计），模型缺失时返回 null 而不是报错 */
   async describe(images, prompt, options = {}) {
+    if (this.locModel) return this._locModelDescribe(images, prompt, options);
     const route = this.resolveModel('vision');
     if (!route) return null;
     const baseUrl = this.baseUrl.replace('/v1', '');
@@ -142,6 +296,7 @@ export class OllamaClient {
    * @returns {Promise<string>} assistant response text
    */
   async chat(messages, options = {}) {
+    if (this.locModel) return this._locModelChat(messages, options);
     const baseUrl = this.baseUrl.replace('/v1', '');
     // tier 路由：调用方传 options.tier=light|heavy，不传则 options.model 优先、默认 heavy
     const route = options.model
@@ -240,6 +395,7 @@ export class OllamaClient {
    * api/generate 传 model:'' + keep_alive:0 是官方释放方式（不同版本略有差异，都试一遍）。
    */
   async _unloadAll() {
+    if (this.locModel) return; // LocModel 自己管理模型的加载/卸载，不归这里管
     const base = this.baseUrl.replace('/v1', '');
     const attempts = [
       { url: `${base}/api/generate`, body: { model: '', keep_alive: 0 } },
@@ -312,6 +468,25 @@ export class OllamaClient {
    * @returns {Promise<{ok: boolean, version: string, models: string[]}>}
    */
   async health() {
+    // LocModel 模式：GET /v1/models 即可判断模型服务是否在线（模型由 LocModel 加载）
+    if (this.locModel) {
+      try {
+        const res = await fetch(`${this.baseUrl}/models`, { signal: AbortSignal.timeout(5000) });
+        if (!res.ok) return { ok: false, version: '', models: [] };
+        const data = await res.json();
+        const ids = (data?.data || []).map((m) => m.id).filter(Boolean);
+        // /v1/models 返回的是 GGUF 绝对路径；把配置里的短名也放进列表，
+        // 保证 resolveModel('vision') 的 includes 判断通过（LocModel 只跑当前模型）。
+        const models = [...ids];
+        for (const name of [this.chatModel, this.visionModel]) {
+          if (name && !models.includes(name)) models.push(name);
+        }
+        this.setAvailableModels(models);
+        return { ok: true, version: 'locmodel', models };
+      } catch {
+        return { ok: false, version: '', models: [] };
+      }
+    }
     try {
       const base = this.baseUrl.replace('/v1', '');
       // version + tags 并行，各 5s 超时

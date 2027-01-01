@@ -45,10 +45,14 @@ async function queryOllamaBusy(config = {}) {
   if (!base) return false;
   try {
     const origin = new URL(base).origin; // http://localhost:11434/v1 -> http://localhost:11434
-    const res = await fetch(`${origin}/api/ps`, { signal: AbortSignal.timeout(1500) });
+    // LocModel 模式（8686）：模型常驻看 OpenAI 兼容的 /v1/models 有没有模型
+    const isLocModel = /:8686$/.test(new URL(base).host || '');
+    const res = await fetch(`${origin}${isLocModel ? '/v1/models' : '/api/ps'}`, { signal: AbortSignal.timeout(1500) });
     if (!res.ok) return false;
     const j = await res.json();
-    const loaded = Array.isArray(j?.models) && j.models.length > 0;
+    const loaded = isLocModel
+      ? (Array.isArray(j?.data) && j.data.length > 0)
+      : (Array.isArray(j?.models) && j.models.length > 0);
     if (!loaded) return false;
     // 模型在显存里，但要看它是不是真的在算 —— 这个要靠 GPU 利用率，
     // 所以先只报"已加载"，由 getGpuState 结合 smi.util 一起判断。

@@ -109,6 +109,25 @@ export function panelKeyWins(panelFile) {
 }
 
 /**
+ * 是否显式启用了 LocModel（OpenAI 兼容模式）。
+ *
+ * 背景：桌面端 engine-settings.json 里可能还留着很久以前保存的
+ * local.baseUrl=http://127.0.0.1:11434/v1 + model=qwen3:8b-chat。默认配置已经
+ * 迁到 LocModel 8686 后，如果启动时无条件被这份旧文件覆盖，Hermes 会立刻对着
+ * 已经退役的 Ollama 端口发请求 —— 界面看起来一切正常，实际所有本地调用 ECONNREFUSED。
+ * 所以显式 LocModel 配置下，旧 Ollama 地址 / 旧默认模型名一律视为过期设置，不覆盖。
+ */
+export function isLocModelConfig(cfg) {
+  const ol = (cfg && cfg.ollama) || {};
+  const mode = String(ol.apiMode || '').trim().toLowerCase();
+  const base = String(ol.baseUrl || '').trim();
+  return mode === 'openai' || mode === 'locmodel' || /:8686(?:\/|$)/.test(base);
+}
+
+const LEGACY_OLLAMA_BASE_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost):11434(?:\/|$)/i;
+const LEGACY_OLLAMA_CHAT_RE = /^qwen3:8b-chat$/i;
+
+/**
  * 把桌面端设置合并进 Hermes 配置（原地改）。
  * @returns {{applied: boolean, file: string|null, reason?: string}}
  */
@@ -127,8 +146,20 @@ export function applyDesktopEngineSettings(cfg, file = findEngineSettingsFile())
   if (provider) cfg.llm = { ...(cfg.llm || {}), provider };
 
   if (s.local && typeof s.local === 'object') {
-    if (s.local.baseUrl) cfg.ollama = { ...(cfg.ollama || {}), baseUrl: String(s.local.baseUrl) };
-    if (s.local.model) cfg.ollama = { ...(cfg.ollama || {}), chatModel: String(s.local.model) };
+    const locModel = isLocModelConfig(cfg);
+    const diskBase = s.local.baseUrl ? String(s.local.baseUrl).trim() : '';
+    const diskModel = s.local.model ? String(s.local.model).trim() : '';
+    const staleLegacyBase = locModel && LEGACY_OLLAMA_BASE_RE.test(diskBase);
+    // 桌面端仍留着 11434 旧地址时，整份 local 配置都是迁到 LocModel 之前保存的：
+    // 地址和模型一起忽略，避免把 8686 + gemma-4-e4b 拆成 8686 + qwen3:8b-chat。
+    if (diskBase && !staleLegacyBase) {
+      cfg.ollama = { ...(cfg.ollama || {}), baseUrl: diskBase };
+    }
+    if (diskModel && !(locModel && (staleLegacyBase || LEGACY_OLLAMA_CHAT_RE.test(diskModel)))) {
+      cfg.ollama = { ...(cfg.ollama || {}), chatModel: diskModel };
+    }
+    // 本地大模型「思考模式」开关（GLB「分析引擎」面板）：关=直出答案最快；开=先思考再回答更稳但明显更慢
+    if (typeof s.local.think === 'boolean') cfg.ollama = { ...(cfg.ollama || {}), enableThinking: s.local.think };
   }
   if (s.cloud && typeof s.cloud === 'object') {
     // 空 key 不覆盖：桌面端只在用户清空时才会给空串，那时应该真的清掉，

@@ -250,13 +250,13 @@ export class DeepAnalyzer {
 
   /** JSON 调用 + 一次散文修复（照抄 HitAnalyzer 的便宜修复）。 */
   async _jsonCall(system, user, opts) {
-    const result = await this.ollama.generate(system, user, { ...opts, parseJson: true });
+    const result = await this.ollama.generate(system, user, { ...opts, parseJson: true, think: false });
     if (result && typeof result === 'object' && !Array.isArray(result)) return result;
     console.warn('[DeepAnalyzer] Non-JSON output, one repair pass...');
     const repaired = await this.ollama.generate(
       '你是 JSON 整理器。只输出 JSON 对象，不要解释、前言、markdown。',
       `整理成 JSON：\n---\n${String(result).slice(0, 6000)}`,
-      { maxTokens: 4096, temperature: 0.1, parseJson: true }
+      { maxTokens: 4096, temperature: 0.1, parseJson: true, think: false }
     );
     if (repaired && typeof repaired === 'object' && !Array.isArray(repaired)) return repaired;
     throw new Error('LLM 未返回可用 JSON');

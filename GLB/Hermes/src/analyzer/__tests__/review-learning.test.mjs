@@ -105,8 +105,10 @@ describe('记忆库 · review_edits 落库与读取', () => {
   });
 
   it('统计最常被删的开头（避雷词要能聚类出模式）', () => {
+    // 2027-01-01：addReviewEdits 幂等去重后，完全相同的行会被跳过；
+    // 要测"同一起手式反复被删"，得塞 3 个起手式相同、正文不同的句子
     for (let i = 0; i < 3; i++) {
-      store.addReviewEdits([{ clipProjectId: null, liveVideoId: 1, collection: '祝老师', kind: 'cut', text: '同学们欢迎大家来' }]);
+      store.addReviewEdits([{ clipProjectId: null, liveVideoId: 1, collection: '祝老师', kind: 'cut', text: `同学们欢迎大家来${i}` }]);
     }
 const top = store.topCutOpenings('祝老师', 5);
     expect(top.length).toBeGreaterThan(0);

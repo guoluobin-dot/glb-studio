@@ -8,6 +8,7 @@ import {
   extractAppellations,
   suggestCorrections,
   buildAnchors,
+  sameSurnameSound,
 } from '../hotword-suggest.js';
 import { MemoryStore } from '../../memory/store.js';
 
@@ -116,6 +117,34 @@ test('教过一次之后，同类变体可以自动入库；另一个姓氏永�
   assert.ok(zhou, '另一个姓氏应给建议');
   assert.equal(zhou.autoAccept, false, '可能是真人，永远不许自动改');
   assert.match(zhou.reason, /真人|姓氏/);
+});
+
+test('IP 正名优先：ASR 把祝老师听成朱老师 57 次，也不能反客为主（2026-12-30）', () => {
+  assert.equal(sameSurnameSound('朱', '祝'), true, '朱/祝 是同音姓氏');
+  assert.equal(sameSurnameSound('周', '祝'), false);
+  const sents = S(
+    ...Array.from({ length: 57 }, () => '同学们跟着朱老师练一遍'),
+    ...Array.from({ length: 12 }, () => '同学们跟着祝老师练一遍'),
+    '今天让江老师给大家示范',
+  );
+  const found = extractAppellations(sents);
+  const anchors = buildAnchors(found, { ipName: '祝老师' });
+  assert.ok(!anchors.some((a) => a.stem === '朱' && a.suffix === '老师'), '同后缀不再把高频错写朱老师当锚点');
+  const out = suggestCorrections(sents, {
+    anchors,
+    ipName: '祝老师',
+    confusables: buildConfusables({}),
+    existing: [],
+    minAnchorCount: 8,
+  });
+  const zhu = out.find((x) => x.from === '朱老师');
+  assert.ok(zhu, '朱老师应被当成听错给出建议：' + JSON.stringify(out.map((x) => x.from + '→' + x.to)));
+  assert.equal(zhu.to, '祝老师', '目标必须是 IP 正名');
+  assert.equal(zhu.autoAccept, true, '同音姓氏 + IP 正名 + 正名出现≥8次 → 自动入库记忆');
+  const jiang = out.find((x) => x.from === '江老师');
+  assert.ok(jiang && jiang.to === '祝老师', '其它姓氏也只指向 IP 正名');
+  assert.equal(jiang.autoAccept, false, '非同一读音的姓氏仍只建议');
+  assert.ok(!out.some((x) => x.from === '祝老师'), '绝不能反过来建议 祝老师→朱老师');
 });
 
 /* ── 台账与采纳/忽略（临时库，绝不碰 hermes.db） ───────────────── */

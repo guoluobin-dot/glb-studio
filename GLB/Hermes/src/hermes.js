@@ -308,9 +308,13 @@ void (async () => {
     const out = await tuneBundleModels(orchestrator.config, {
       totalRamBytes: totalmem(),
       fetchTags: async () => {
-        const r = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined });
+        // LocModel 模式（baseUrl 指向 8686）：模型列表走 OpenAI 兼容的 /v1/models
+        const base = String(orchestrator.config?.ollama?.baseUrl || 'http://127.0.0.1:11434/v1').replace(/\/+$/, '');
+        const isLocModel = /:8686(?:\/|$)/.test(base);
+        const url = isLocModel ? `${base}/models` : 'http://127.0.0.1:11434/api/tags';
+        const r = await fetch(url, { signal: AbortSignal.timeout ? AbortSignal.timeout(3000) : undefined });
         const j = await r.json();
-        return (j?.models || []).map((m) => String(m?.name || '')).filter(Boolean);
+        return (j?.models || j?.data || []).map((m) => String(m?.name || m?.id || '')).filter(Boolean);
       },
       pull: (model) => {
         if (!existsSync(ollamaExe)) { console.log(`[autoTune] 找不到 ${ollamaExe}，没法后台拉取 ${model}`); return; }

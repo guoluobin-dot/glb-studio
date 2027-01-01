@@ -208,6 +208,7 @@ export async function punctuateWithModel(segments, llm, opts = {}) {
         `逐条补上标点，按示例的 JSON 格式输出全部 ${idxs.length} 条。`,
         {
           parseJson: true,
+          think: false,
           temperature: Number(opts.temperature ?? 0.1),
           maxTokens: Number(opts.maxTokens) || Math.min(4096, idxs.length * 140 + 400),
           timeout: Number(opts.timeout) || 120000

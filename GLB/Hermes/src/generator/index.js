@@ -9,9 +9,11 @@
  * All powered by Ollama for text generation, ffmpeg for video/image processing.
  */
 
-import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync, readdirSync } from 'fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync, statSync, readdirSync, unlinkSync, copyFileSync } from 'fs';
 import { join, dirname, basename, extname } from 'path';
 import { fileURLToPath } from 'url';
+import { createHash } from 'crypto';
+import { tmpdir } from 'os';
 import { FFmpegHelper, escapeDrawtext, escapeSubtitlesPath, escapeFilterPath } from '../analyzer/ffmpeg-helper.js';
 import { ASRHelper } from '../analyzer/asr-helper.js';
 
@@ -100,6 +102,425 @@ function sanitizeAssField(v) {
   return String(v ?? '').replace(/[,=}{]/g, ' ').trim();
 }
 
+/* ────────────────── 渲染文案 & 字体工具（2026-12-31） ────────────────── */
+
+/**
+ * drawtext（libfreetype + 中文字体）画不了 emoji / 象形符号 / 变体选择符，
+ * 留着就会在封面和标题上变成一排「□」。渲染前统一去掉，只保留能正常显示的字符。
+ * 标题数据本身（给平台填的文案）不受影响，这里只处理烧进画面的文本。
+ */
+export function sanitizeRenderText(input) {
+  return String(input ?? '')
+    .replace(/[\u200D\u20E3\uFE0E\uFE0F]/g, '')
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{1F1E6}-\u{1F1FF}]/gu, '')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
+const CJK_TEXT_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/;
+
+function hasCJK(text) {
+  return CJK_TEXT_RE.test(String(text || ''));
+}
+
+/* ────────────────── 画面文字智能换行（2026-12-31） ────────────────── */
+
+/** 估算单个字符宽度（以字号为 1em 单位）：中文/全角 1em，英文数字约 0.55em */
+function charWidthEm(ch) {
+  if (!ch) return 0;
+  const code = ch.codePointAt(0);
+  if (code >= 0x2E80) return 1; // CJK / 全角标点
+  if (ch === ' ') return 0.32;
+  if (/[iIl1.,:;'!|]/.test(ch)) return 0.34;
+  if (/[A-Z]/.test(ch)) return 0.68;
+  if (/[a-z0-9]/.test(ch)) return 0.56;
+  return 0.6;
+}
+
+function measureTextEm(text) {
+  let w = 0;
+  for (const ch of Array.from(String(text || ''))) w += charWidthEm(ch);
+  return w;
+}
+
+const WRAP_CLOSE_PUNCT_RE = /^[，。！？；：、,.!?;:）)】》”’…—]+$/;
+const WRAP_OPEN_PUNCT_RE = /^[（(【《“‘]+$/;
+const WRAP_ENDS_PUNCT_RE = /[，。！？；：、,.!?;:）)】》”’…—]$/;
+
+/**
+ * 把文案切成“不可再拆的词”：
+ * 优先用 Intl.Segmenter 做中文分词（声带/激活/只是 等词不会被拆到两行），
+ * 标点粘在前一个词上，开引号/括号粘在后一个词上；没有 Segmenter 时回退成
+ * ASCII 单词整体 + 中文单字。词内绝不换行，除非整个词本身宽过一行。
+ */
+function wrapTextUnits(clean) {
+  let raw = [];
+  try {
+    if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+      const seg = new Intl.Segmenter('zh', { granularity: 'word' });
+      for (const part of seg.segment(clean)) {
+        if (part && part.segment) raw.push(part.segment);
+      }
+    }
+  } catch { raw = []; }
+  if (!raw.length) {
+    let i = 0;
+    while (i < clean.length) {
+      const ch = clean[i];
+      if (/\s/.test(ch)) {
+        raw.push(' ');
+        i++;
+      } else if (/[A-Za-z0-9]/.test(ch)) {
+        let j = i + 1;
+        while (j < clean.length && /[A-Za-z0-9'’_-]/.test(clean[j])) j++;
+        raw.push(clean.slice(i, j));
+        i = j;
+      } else {
+        raw.push(ch);
+        i++;
+      }
+    }
+  }
+  const units = [];
+  let pendingOpen = '';
+  const pushUnit = (text) => {
+    if (!text) return;
+    units.push({
+      text,
+      space: false,
+      width: measureTextEm(text),
+      punctEnd: WRAP_ENDS_PUNCT_RE.test(text),
+    });
+  };
+  for (const seg of raw) {
+    if (!seg) continue;
+    if (/^\s+$/.test(seg)) {
+      if (pendingOpen) {
+        pushUnit(pendingOpen);
+        pendingOpen = '';
+      }
+      units.push({ text: ' ', space: true, width: charWidthEm(' '), punctEnd: false });
+      continue;
+    }
+    if (WRAP_OPEN_PUNCT_RE.test(seg)) {
+      pendingOpen += seg;
+      continue;
+    }
+    if (WRAP_CLOSE_PUNCT_RE.test(seg)) {
+      while (units.length && units[units.length - 1].space) units.pop();
+      if (units.length && !pendingOpen) {
+        const prev = units[units.length - 1];
+        prev.text += seg;
+        prev.width = measureTextEm(prev.text);
+        prev.punctEnd = true;
+      } else {
+        pushUnit(pendingOpen + seg);
+        pendingOpen = '';
+      }
+      continue;
+    }
+    const text = pendingOpen ? pendingOpen + seg : seg;
+    pendingOpen = '';
+    const prev = units.length ? units[units.length - 1] : null;
+    if (prev && !prev.space && Array.from(text).length === 1 && CJK_TEXT_RE.test(text) && prev.text === text) {
+      // 分词器会把“试试”拆成两个“试”，合并同字叠词，避免在叠词中间断行
+      prev.text += text;
+      prev.width = measureTextEm(prev.text);
+      continue;
+    }
+    pushUnit(text);
+  }
+  if (pendingOpen) pushUnit(pendingOpen);
+  while (units.length && units[0].space) units.shift();
+  while (units.length && units[units.length - 1].space) units.pop();
+  return units;
+}
+
+/**
+ * 按像素宽度把文案折成多行：
+ * 1) 只在词边界/标点后断行，绝不把“声带”“激活”这类词拆开；
+ * 2) 行数取能放下的最少行数；
+ * 3) 同样行数下用 DP 把每行宽度尽量均分，并优先在标点后断行。
+ */
+function wrapTextLines(text, fontSize, maxWidth) {
+  const clean = String(text || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+  const maxEm = Math.max(1, maxWidth / Math.max(1, fontSize));
+  const units = wrapTextUnits(clean);
+  if (!units.length) return [];
+
+  // 单个词本身宽过一行时，才允许按字符拆开（例如超长英文单词/网址）
+  const tokens = [];
+  for (const u of units) {
+    if (u.space || u.width <= maxEm + 1e-6) {
+      tokens.push(u);
+      continue;
+    }
+    let cur = '';
+    let curW = 0;
+    for (const ch of Array.from(u.text)) {
+      const cw = charWidthEm(ch);
+      if (cur && curW + cw > maxEm) {
+        tokens.push({ text: cur, space: false, width: curW, punctEnd: WRAP_ENDS_PUNCT_RE.test(cur) });
+        cur = '';
+        curW = 0;
+      }
+      cur += ch;
+      curW += cw;
+    }
+    if (cur) tokens.push({ text: cur, space: false, width: curW, punctEnd: WRAP_ENDS_PUNCT_RE.test(cur) });
+  }
+
+  const n = tokens.length;
+  const totalWidth = measureTextEm(clean);
+  const minL = Math.max(1, Math.ceil((totalWidth - 1e-6) / maxEm));
+
+  // 贪心行数作为可行上界，DP 只需要在 minL..greedyL 之间找
+  let greedyL = 0;
+  for (let i = 0; i < n;) {
+    while (i < n && tokens[i].space) i++;
+    if (i >= n) break;
+    let w = 0;
+    let j = i;
+    for (; j < n; j++) {
+      if (tokens[j].space) { w += tokens[j].width; continue; }
+      if (w + tokens[j].width > maxEm + 1e-6 && j > i) break;
+      w += tokens[j].width;
+    }
+    greedyL++;
+    i = j > i ? j : i + 1;
+  }
+  if (!greedyL) return [clean];
+  const maxL = Math.min(n, Math.max(greedyL, minL));
+
+  const lineInfo = (start, end) => {
+    const rawText = tokens.slice(start, end).map((t) => t.text).join('');
+    const line = rawText.trim();
+    let next = end;
+    let spaced = false;
+    while (next < n && tokens[next].space) { spaced = true; next++; }
+    const lastNonSpace = (() => {
+      let k = end - 1;
+      while (k >= start && tokens[k].space) k--;
+      return k >= start ? tokens[k] : null;
+    })();
+    const goodBreak = next >= n || spaced || Boolean(lastNonSpace && lastNonSpace.punctEnd);
+    return { line, width: measureTextEm(line), next, goodBreak };
+  };
+
+  for (let L = minL; L <= maxL; L++) {
+    const target = totalWidth / L;
+    const dp = Array.from({ length: L + 1 }, () => new Array(n + 1).fill(Infinity));
+    const prev = Array.from({ length: L + 1 }, () => new Array(n + 1).fill(-1));
+    dp[0][0] = 0;
+    for (let l = 1; l <= L; l++) {
+      for (let state = 0; state <= n; state++) {
+        const baseCost = dp[l - 1][state];
+        if (!Number.isFinite(baseCost)) continue;
+        let start = state;
+        while (start < n && tokens[start].space) start++;
+        if (start >= n) continue;
+        let w = 0;
+        for (let j = start; j < n; j++) {
+          if (tokens[j].space) { w += tokens[j].width; continue; }
+          if (w + tokens[j].width > maxEm + 1e-6) break;
+          w += tokens[j].width;
+          const info = lineInfo(start, j + 1);
+          if (!info.line || info.width > maxEm + 1e-6) continue;
+          const diff = info.width - target;
+          const cost = baseCost + diff * diff + (info.goodBreak ? 0 : 0.04);
+          if (cost < dp[l][info.next]) {
+            dp[l][info.next] = cost;
+            prev[l][info.next] = start;
+          }
+        }
+      }
+    }
+    if (Number.isFinite(dp[L][n])) {
+      const lines = [];
+      let end = n;
+      for (let l = L; l >= 1; l--) {
+        const start = prev[l][end];
+        if (start < 0) break;
+        lines.unshift(tokens.slice(start, end).map((t) => t.text).join('').trim());
+        end = start;
+      }
+      if (lines.length === L && lines.every(Boolean)) return lines;
+    }
+  }
+
+  // 极端情况兜底：按词贪心折行，仍然不拆词
+  const lines = [];
+  for (let i = 0; i < n;) {
+    while (i < n && tokens[i].space) i++;
+    if (i >= n) break;
+    let w = 0;
+    let j = i;
+    let text = '';
+    for (; j < n; j++) {
+      if (tokens[j].space) {
+        if (text) { w += tokens[j].width; text += tokens[j].text; }
+        continue;
+      }
+      if (w + tokens[j].width > maxEm + 1e-6 && text) break;
+      w += tokens[j].width;
+      text += tokens[j].text;
+    }
+    const line = text.trim();
+    if (line) lines.push(line);
+    i = j > i ? j : i + 1;
+  }
+  return lines.length ? lines : [clean];
+}
+
+/**
+ * 封面文字投影参数（0=关闭；1..10 越大投影越重）。
+ * 偏移按实际字号缩放，保证 720p/1080p/横竖屏观感一致；预览端使用同一公式。
+ */
+function coverTextShadowSpec(textShadow, fontSize) {
+  const s = Number.isFinite(Number(textShadow)) ? Math.max(0, Math.min(10, Number(textShadow))) : 4;
+  if (!(s > 0)) return null;
+  const offset = Math.max(1, Math.round(Math.max(1, fontSize) * (0.05 + s * 0.008)));
+  const opacity = Math.min(0.85, 0.25 + s * 0.06);
+  return { offset, opacity: Math.round(opacity * 100) / 100 };
+}
+
+/**
+ * 自动换行 + 自动缩字号：从 baseSize 往下试，直到行数 ≤ maxLines 且每行都不超宽。
+ * autoWrap=false 时按单行处理（只缩字号不换行），仍然保证不会左右被裁。
+ */
+function fitTextBlock(text, baseSize, maxWidth, { maxLines = 3, autoWrap = true, minRatio = 0.55 } = {}) {
+  const clean = String(text || '').replace(/\r?\n/g, ' ').replace(/\s+/g, ' ').trim();
+  const maxSize = Math.max(10, Math.round(baseSize));
+  if (!clean) return { fontSize: maxSize, lines: [] };
+  const minSize = Math.max(8, Math.round(baseSize * minRatio));
+  const lineCap = autoWrap ? maxLines : 1;
+  for (let size = maxSize; size >= minSize; size--) {
+    const lines = wrapTextLines(clean, size, maxWidth);
+    if (lines.length <= lineCap) return { fontSize: size, lines };
+    if (!autoWrap) continue;
+  }
+  // 缩到最小字号仍多于 maxLines：允许自然多行（宁可多一行，也不能丢字/裁字）
+  const lines = wrapTextLines(clean, minSize, maxWidth);
+  return { fontSize: minSize, lines };
+}
+
+/** 只带拉丁字形的字体：标题/字幕里有中文时不能选它们，否则整行变豆腐块 */
+const LATIN_ONLY_FONTS = new Set(['Arial', 'Times New Roman', 'Segoe UI', 'Impact']);
+
+/** 剪映模板字体缓存里那些文件名 → 展示名（界面下拉用的名字） */
+const JIANYING_FONT_ALIASES = {
+  'SmileySans-Oblique': '得意黑',
+  'SourceHanSansCN-Heavy': '思源黑体 Heavy',
+  'SourceHanSerifCN-Heavy': '思源宋体 Heavy',
+  'HelloFont ID DunDunTi': '钝钝体',
+  'HelloFont ID HeiTang': '黑糖体',
+  'HelloFont ID JiXieTi': '机械体',
+  'HelloFont ID JiangHuTi': '江湖体',
+  'HelloFont ID YouQiTi': '油漆体',
+  'HelloFont ID Pinocchio': '匹诺曹体',
+  'Hellofont ID DaZiBao': '大字报体',
+  'Hellofont ID LieJinTi': '烈金体',
+};
+
+/** 系统字体显示名 → ASS/libass 能认的家族名（drawtext 走 fontfile 用不到这层） */
+const ASS_SYSTEM_FAMILY = {
+  '微软雅黑': 'Microsoft YaHei',
+  '微软雅黑粗体': 'Microsoft YaHei',
+  '黑体': 'SimHei',
+  '宋体': 'SimSun',
+  '楷体': 'KaiTi',
+  '仿宋': 'FangSong',
+  '思源黑体': 'Noto Sans SC',
+  '思源宋体': 'Noto Serif SC',
+  '苹方': 'PingFang SC',
+  'Arial': 'Arial',
+  'Times New Roman': 'Times New Roman',
+  'Segoe UI': 'Segoe UI',
+  'Impact': 'Impact',
+};
+
+/**
+ * 读字体文件 name 表里的家族名（libass 的 FontName 必须写字体内部家族名，
+ * 而不是文件名：新青年体.ttf 的家族名是 "WenYue XinQingNianTi (Non-Commercial Use) W8"）。
+ * 支持 ttf/otf/ttc；解析失败返回空串，调用方回退到展示名。
+ */
+export function readFontFamilyName(file) {
+  try {
+    const b = readFileSync(file);
+    let base = 0;
+    if (b.toString('ascii', 0, 4) === 'ttcf') base = b.readUInt32BE(12);
+    if (b.length < base + 12) return '';
+    const numTables = b.readUInt16BE(base + 4);
+    let nameOff = -1;
+    for (let i = 0; i < numTables; i++) {
+      const p = base + 12 + i * 16;
+      if (p + 16 > b.length) break;
+      if (b.toString('ascii', p, p + 4) === 'name') {
+        nameOff = b.readUInt32BE(p + 8);
+        break;
+      }
+    }
+    if (nameOff < 0 || nameOff + 6 > b.length) return '';
+    const count = b.readUInt16BE(nameOff + 2);
+    const strOff = nameOff + b.readUInt16BE(nameOff + 4);
+    const recs = [];
+    for (let i = 0; i < count; i++) {
+      const r = nameOff + 6 + i * 12;
+      if (r + 12 > b.length) break;
+      const platform = b.readUInt16BE(r);
+      const lang = b.readUInt16BE(r + 4);
+      const nameId = b.readUInt16BE(r + 6);
+      const len = b.readUInt16BE(r + 8);
+      const off = strOff + b.readUInt16BE(r + 10);
+      if (![1, 16].includes(nameId) || off + len > b.length) continue;
+      let s = '';
+      if (platform === 3 || platform === 0) {
+        const raw = b.subarray(off, off + len);
+        const sw = Buffer.alloc(len);
+        for (let k = 0; k + 1 < len; k += 2) { sw[k] = raw[k + 1]; sw[k + 1] = raw[k]; }
+        s = sw.toString('utf16le');
+      } else if (platform === 1) {
+        s = b.toString('latin1', off, off + len);
+      }
+      if (s) recs.push({ platform, lang, nameId, s: s.trim() });
+    }
+    // 优先英文家族名（libass 在无 fontconfig 配置时对英文名匹配最稳）
+    const pick = (cond) => recs.find(cond)?.s || '';
+    return (
+      pick((x) => x.nameId === 16 && x.platform === 3 && x.lang === 0x409)
+      || pick((x) => x.nameId === 1 && x.platform === 3 && x.lang === 0x409)
+      || pick((x) => x.nameId === 16 && x.platform === 3)
+      || pick((x) => x.nameId === 1 && x.platform === 3)
+      || pick((x) => x.nameId === 1)
+      || ''
+    );
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 检查粗剪/成片音画时间轴是否异常（旧切片预卷、拼接错位、容器时长虚长等）。
+ * 返回 null 表示通过；否则返回问题列表与实测值，供出片前自动重建/告警。
+ */
+export function roughcutTimingIssue(meta) {
+  const streams = Array.isArray(meta?.streams) ? meta.streams : [];
+  const v = streams.find((s) => s.codec_type === 'video');
+  const a = streams.find((s) => s.codec_type === 'audio');
+  if (!v || !a) return null;
+  const vStart = Number(v.start_time) || 0;
+  const aStart = Number(a.start_time) || 0;
+  const vDur = Number(v.duration) || 0;
+  const aDur = Number(a.duration) || 0;
+  const fmtDur = Number(meta?.format?.duration) || 0;
+  const issues = [];
+  if (Math.abs(vStart - aStart) > 0.12) issues.push(`音画起点差 ${(vStart - aStart).toFixed(3)}s`);
+  if (vDur > 0 && aDur > 0 && Math.abs(vDur - aDur) > 0.25) issues.push(`音画时长差 ${(aDur - vDur).toFixed(3)}s`);
+  if (fmtDur > 0 && vDur > 0 && Math.abs(fmtDur - vDur) > 0.5) issues.push(`容器比视频长 ${(fmtDur - vDur).toFixed(3)}s`);
+  return issues.length ? { issues, vStart, aStart, vDur, aDur, fmtDur } : null;
+}
+
 export class ContentGenerator {
   constructor(ollama, store, config) {
     this.ollama = ollama;
@@ -134,22 +555,32 @@ export class ContentGenerator {
     };
     this._running.add(projectId);
     try {
+      const project = this.store.getClipProject(projectId);
+      if (!project) throw new Error(`Clip project not found: ${projectId}`);
       // 视频信息:自动变焦要用关键帧(情绪/能量峰),没有依据就只能在整片上乱推
+      // 2026-12-31 修复：原先把 project 写在后面导致 ReferenceError，且查询了不存在的
+      // emotion 列、只取 draft，异常又被静默吞掉，keyframes 永远是空的。改用真实列：
+      // hook_quality(钩子强度) + viral_potential(传播潜力) + theme_confidence(主题置信度)。
       let keyframes = [];
       try {
         const segs = this.store.db
           .prepare(
-            `SELECT start_ms, end_ms, hook_quality, emotion FROM live_segments
-              WHERE live_video_id = ? AND status = 'draft' ORDER BY segment_index`
+            `SELECT start_ms, end_ms, hook_quality, viral_potential, theme_confidence FROM live_segments
+              WHERE live_video_id = ? AND status != 'superseded' ORDER BY segment_index`
           )
           .all(project.live_video_id) || [];
         keyframes = segs
           .map((s) => ({
-            sec: (Number(s.start_ms) + Number(s.end_ms)) / 2000,
-            score: (Number(s.hook_quality) || 0) * 0.6 + (Number(s.emotion) || 0) * 0.4
+            sec: ((Number(s.start_ms) || 0) + (Number(s.end_ms) || 0)) / 2000,
+            score: Math.max(0, Math.min(1,
+              (Number(s.hook_quality) || 0) * 0.55
+              + (Number(s.viral_potential) || 0) * 0.3
+              + (Number(s.theme_confidence) || 0) * 0.15))
           }))
-          .filter((k) => k.score > 0);
-      } catch { /* 拿不到就不做自动变焦,不能因此让整个出片失败 */ }
+          .filter((k) => k.sec > 0 && k.score > 0);
+      } catch (err) {
+        console.warn(`[ContentGenerator] 取自动变焦关键帧失败（跳过自动变焦）: ${err.message}`);
+      }
 
       return await this._generateAllInner(projectId, {
         transcript: options.transcript,
@@ -394,6 +825,44 @@ export class ContentGenerator {
       }
       if (!roughcutPath) throw new Error('找不到粗剪视频（draft 目录无片段），请先回到粗剪页重新剪');
 
+      // 2026-12-31 出片前粗剪体检：旧版切片音频直通会在每段开头留下约 1s 隐藏预卷，
+      // 拼接后表现为"越播视频越快/音画越来越不同步"。检测到时间轴异常且有切片时，
+      // 自动用切片重建一条音画对齐的粗剪（旧切片由 concatCopy 的安全拼接兜底修复）。
+      if (roughcutPath && this.ffmpeg.isAvailable) {
+        try {
+          const roughMeta = await this.ffmpeg.getMetadata(roughcutPath);
+          const issue = roughcutTimingIssue(roughMeta);
+          if (issue) {
+            const usableClips = clipFiles.filter((p) => existsSync(p));
+            if (usableClips.length > 1) {
+              console.warn(`[ContentGenerator] 粗剪音画时间轴异常（${issue.issues.join('，')}），改用 ${usableClips.length} 个切片重建对齐粗剪`);
+              // 先写独立对齐副本，避免预览播放器占用原粗剪时覆盖失败；成功后再尽量回写原文件
+              const alignedPath = roughcutPath.replace(/\.mp4$/i, '') + '.aligned.mp4';
+              await this.ffmpeg.concatCopy(usableClips, alignedPath);
+              const fixedMeta = await this.ffmpeg.getMetadata(alignedPath).catch(() => null);
+              const still = fixedMeta ? roughcutTimingIssue(fixedMeta) : null;
+              if (still) {
+                console.log(`[ContentGenerator] 粗剪重建后仍异常（${still.issues.join('，')}），交给合成阶段继续兜底`);
+                roughcutPath = alignedPath;
+              } else {
+                try {
+                  copyFileSync(alignedPath, roughcutPath);
+                  try { unlinkSync(alignedPath); } catch { /* ignore */ }
+                } catch (copyErr) {
+                  console.warn(`[ContentGenerator] 原粗剪被占用，改用对齐副本继续出片: ${copyErr.message}`);
+                  roughcutPath = alignedPath;
+                }
+                console.log('[ContentGenerator] 粗剪已重建并通过音画时间轴检查');
+              }
+            } else {
+              console.warn(`[ContentGenerator] 粗剪音画时间轴异常（${issue.issues.join('，')}），但缺少多段切片可重建`);
+            }
+          }
+        } catch (err) {
+          console.warn(`[ContentGenerator] 粗剪时间轴检查失败（继续出片）: ${err.message}`);
+        }
+      }
+
       // Step 2c: 时间轴偏移（第 i 段在成片中的起始 = 前面各段时长之和）
       //
       // 2026-09-30 逐句裁剪对齐：段若带 cuts,实际进成片的是各子区间拼接,
@@ -436,11 +905,17 @@ export class ContentGenerator {
         console.log('[ContentGenerator] 字幕已关闭,跳过 srt 生成');
       }
 
-      // Step 5: 封面（成片第一帧 + 主标题 + 历史同款风格）
+      // Step 5: 封面
+      // 2026-12-31：用户上传了封面图时，不再从粗剪里「莫名其妙截一帧」当封面文件，
+      // 而是用上传的封面图 + 同一句标题合成 _cover.jpg（与成片第一帧一致）。
+      // 没上传封面图才走原来的抽帧挑封面逻辑。
       let covers = [];
       if (opts.covers) {
         const coverPath = join(outputDir, `${videoName}_cover.jpg`);
-        const cover = await this._generateCover(hookSeg, roughcutPath, coverPath, title);
+        const upCover = opts.coverImage && opts.coverImage.usePath ? String(opts.coverImage.usePath).trim() : '';
+        const cover = upCover && existsSync(upCover)
+          ? await this._generateCoverFromUpload(upCover, coverPath, title, roughcutPath, opts)
+          : await this._generateCover(hookSeg, roughcutPath, coverPath, title);
         covers = [{ segmentIndex: 0, path: coverPath, ...cover }];
       } else {
         console.log('[ContentGenerator] 封面已关闭,跳过封面生成');
@@ -517,6 +992,20 @@ export class ContentGenerator {
         finalPath = roughcutPath;
       }
       const finalVideos = finalPath ? [{ segmentIndex: 0, path: finalPath }] : [];
+
+      // 2026-12-31：字幕已经烧进成片，.srt 只是合成用的中间产物。
+      // 用户反馈成片目录里多一个「不知道干嘛用的」srt 文件 —— 默认合成完就删掉，
+      // 只有显式要求保留字幕文件（opts.exportSrt / opts.subtitlesFile）才留在成片目录。
+      const keepSrtFile = opts.exportSrt === true || opts.exportSrt === 'true'
+        || opts.subtitlesFile === true || opts.subtitlesFile === 'true';
+      if (!keepSrtFile && subtitles.length) {
+        for (const sub of subtitles) {
+          try {
+            if (sub.path && existsSync(sub.path)) unlinkSync(sub.path);
+          } catch { /* 删不掉不影响成片 */ }
+        }
+        subtitles = [];
+      }
 
       // Store outputs
       for (const sub of subtitles) {
@@ -990,38 +1479,27 @@ Generate 3 title options. Output as specified JSON.`;
     }
 
     try {
-      // 2026-09-27：封面帧不再固定取视频第 0 帧。
-      // 旧 bug：这里算出 startSec 后从未被使用，实际走的是 extractFirstFrame（ffmpeg -ss 00:00:00），
-      // 于是黑场/转场/主播还没进入状态的那帧被当成封面——"封面总截不相关的图"的直接原因。
-      // 且 startMs 属于原始直播时间轴，套到粗剪成片上会 seek 到错误的秒数（这也是当年算完不敢用的原因）。
-      // 正确做法是拿 Step 2c 算好的 _offsetMs（成片时间轴），在区间内抽候选帧再挑。
+      // 2026-12-31 提速：原来抽 6 张候选帧再调视觉模型打分（实测 ~20s）+ 再调一次版式 LLM。
+      // 现在直接取成片前段 1 帧（跳过开场转场/黑场），封面文件 0.3s 内产出。
       const coverDir = dirname(outputPath);
-      const coverStamp = `coverpick_${Date.now()}`;
-      const framePath = await this._pickCoverFrame(videoPath, segment, coverDir, coverStamp);
-      if (!framePath || !existsSync(framePath)) {
+      const framePath = join(coverDir, `coverpick_${Date.now()}.jpg`);
+      const meta = await this.ffmpeg.getMetadata(videoPath).catch(() => ({}));
+      const vs = (Array.isArray(meta?.streams) ? meta.streams : []).find((s) => s.codec_type === 'video');
+      const fw = Number(vs?.width) || 1080;
+      const fh = Number(vs?.height) || 1920;
+      const totalSec = Number(meta?.format?.duration) || 0;
+      const pickAt = Math.min(Math.max(0.8, 1.2), Math.max(0.8, totalSec - 0.5));
+      await this.ffmpeg.run(this.ffmpeg.ffmpegPath, [
+        '-ss', pickAt.toFixed(2), '-i', videoPath, '-frames:v', '1', '-q:v', '2', '-y', framePath,
+      ]);
+      if (!existsSync(framePath) || statSync(framePath).size < 100) {
+        await this.ffmpeg.run(this.ffmpeg.ffmpegPath, ['-ss', '0', '-i', videoPath, '-frames:v', '1', '-q:v', '2', '-y', framePath]);
+      }
+      if (!existsSync(framePath) || statSync(framePath).size < 100) {
         console.warn('[ContentGenerator] 封面抽帧失败（ffmpeg 不可用或源视频损坏），跳过封面生成');
         return { path: null, layout: 'no_frame', retroFrom: null };
       }
-
-      // Get cover design suggestion from LLM
-      const designPrompt = `Suggest a cover design for this viral short video.
-
-Title: ${titleInfo?.text || 'Video'}
-Theme: ${segment.themeName || 'general'}
-
-Output design JSON.`;
-
-      let design = null;
-      try {
-        design = await this.ollama.generate(COVER_PROMPT, designPrompt, {
-          maxTokens: 1024,
-          temperature: 0.5,
-          parseJson: true,
-          tier: 'light', // 封面版式是小判断，走轻路由
-        });
-      } catch (err) {
-        console.warn(`[ContentGenerator] Cover design LLM failed: ${err.message}`);
-      }
+      const design = null;
 
       // 历史同款：找该段匹配过的爆款主题，封面设计往同款上靠
       let retroFrom = null;
@@ -1040,30 +1518,26 @@ Output design JSON.`;
         } catch { /* ignore */ }
       }
 
-      // Use ffmpeg to overlay title text on the chosen frame
-      const titleText = escapeDrawtext(titleInfo?.text || 'Video');
-      // 2026-09-24：固定 48 号，标题一长 text_w 就超过画面宽、x 变负被裁掉。
-      // 按字数估宽，超过画宽 86% 就等比缩字号（与封面链路同一套做法）。
-      const rawLen = Array.from(String(titleInfo?.text || 'Video')).reduce((a, ch) => a + (ch.charCodeAt(0) > 255 ? 1 : 0.55), 0);
-      const titleSize = Math.max(20, Math.min(48, Math.round(48 * Math.min(1, (1080 * 0.86) / Math.max(1, rawLen * 48)))));
-      const fontFile = this._findFontFile();
-      // fontfile 走专用转义：escapeSubtitlesPath 会把盘符的冒号转掉，字体就找不到了
+      // 用 ffmpeg 把标题烧到封面上：自动换行 + 自适应字号，长标题不会被左右裁掉
+      const safeCoverTitle = sanitizeRenderText(titleInfo?.text || '') || 'Video';
+      const coverScale = fh / 1920 || 1;
+      const fit = fitTextBlock(safeCoverTitle, Math.max(16, Math.round(48 * coverScale)), fw * 0.9, {
+        maxLines: 3, autoWrap: true, minRatio: 0.55,
+      });
+      // 字体走 _resolveFontFile（会把冒号正确转义；找不到/中文选了拉丁字体时回退微软雅黑）
+      const fontFile = this._resolveFontFile('', safeCoverTitle);
       const fontParam = fontFile ? `:fontfile='${escapeFilterPath(fontFile)}'` : '';
-      const drawtext = `drawtext=text='${titleText}':fontsize=${titleSize}:fontcolor=white:box=1:boxcolor=#FF6B35@0.8:x=(w-text_w)/2:y=30${fontParam}`;
-
-      await this.ffmpeg.run(this.ffmpeg.ffmpegPath, [
-        '-i', framePath,
-        '-vf', drawtext,
-        '-y',
-        outputPath
-      ]);
-
-      // Clean up raw frame
+      const tmpFiles = [];
       try {
-        const { unlinkSync } = await import('fs');
-        if (existsSync(framePath)) unlinkSync(framePath);
-      } catch {
-        // ignore cleanup errors
+        const txt = this._writeTempText(fit.lines.join('\n'), tmpFiles);
+        const drawtext =
+          `drawtext=textfile='${escapeFilterPath(txt)}':expansion=none:fontsize=${fit.fontSize}:line_spacing=${Math.max(2, Math.round(fit.fontSize * 0.16))}:` +
+          `fontcolor=white:box=1:boxcolor=#FF6B35@0.8:boxborderw=${Math.max(8, Math.round(14 * coverScale))}:` +
+          `x=(w-text_w)/2:y=${Math.round(20 * coverScale)}${fontParam}`;
+        await this.ffmpeg.run(this.ffmpeg.ffmpegPath, ['-i', framePath, '-vf', drawtext, '-frames:v', '1', '-q:v', '2', '-y', outputPath]);
+      } finally {
+        for (const f of tmpFiles) { try { if (existsSync(f)) unlinkSync(f); } catch { /* ignore */ } }
+        try { if (existsSync(framePath)) unlinkSync(framePath); } catch { /* ignore */ }
       }
 
       return {
@@ -1076,6 +1550,82 @@ Output design JSON.`;
     } catch (err) {
       console.error(`[ContentGenerator] Cover generation failed: ${err.message}`);
       return { path: null, layout: 'failed', error: err.message };
+    }
+  }
+
+  /**
+   * 用「用户上传的封面图」合成成片目录里的 _cover.jpg（2026-12-31）。
+   *
+   * 以前不管有没有上传封面，都会从粗剪里抽一帧 + 调视觉模型挑「最好看的一帧」当封面文件，
+   * 于是用户看到成片旁边躺着一张「莫名其妙截的图」。现在有上传封面时：
+   * 同一张封面图 + 同一句标题文案 + 同一画幅 → 与成片第一帧完全一致。
+   * 同时保持原图颜色（不做任何压暗/调色）。
+   */
+  async _generateCoverFromUpload(coverPath, outputPath, titleInfo, roughcutPath, opts = {}) {
+    try {
+      const coverCfg = opts.coverImage && typeof opts.coverImage === 'object' ? opts.coverImage : {};
+      const ts = opts.titleFontStyle && typeof opts.titleFontStyle === 'object' ? opts.titleFontStyle : {};
+      const meta = await this.ffmpeg.getMetadata(roughcutPath).catch(() => ({}));
+      const vStream = (Array.isArray(meta?.streams) ? meta.streams : []).find((s) => s.codec_type === 'video');
+      const w0 = Number(vStream?.width) || 1080;
+      const h0 = Number(vStream?.height) || 1920;
+      const wantVertical = opts.vertical !== false;
+      const outW = wantVertical ? Math.floor((h0 * 9) / 16 / 2) * 2 : Math.ceil((h0 * 16) / 9 / 2) * 2;
+      const outH = wantVertical ? h0 : Math.ceil((outW * 9) / 16 / 2) * 2;
+
+      const safeTitle = sanitizeRenderText(titleInfo?.text || '');
+      const font = this._resolveFontFile(ts.font, safeTitle);
+      const fontParam = font ? `:fontfile='${escapeFilterPath(font)}'` : '';
+      const textY = Math.max(0.02, Math.min(0.98, Number(coverCfg.textY ?? 0.68)));
+      const scaleY = outH / 1920 || 1;
+      const basePx = Number(coverCfg.textSize) > 0 ? Number(coverCfg.textSize) * scaleY : 46 * scaleY;
+      // 2026-12-31：封面文案按画面宽度自动换行 + 自适应字号，长标题不会再左右被裁掉
+      const fit = fitTextBlock(safeTitle, Math.max(14, basePx), outW * 0.9, {
+        maxLines: 3, autoWrap: coverCfg.autoWrap !== false, minRatio: 0.55,
+      });
+      const color = /^#[0-9a-fA-F]{6}$/.test(String(coverCfg.textColor || '')) ? String(coverCfg.textColor) : 'white';
+      const outline = Number(coverCfg.textOutline) > 0
+        ? Math.max(1, Math.round(Number(coverCfg.textOutline) * scaleY))
+        : Math.max(2, Math.round(3 * scaleY));
+      const shadow = coverTextShadowSpec(coverCfg.textShadow, fit.fontSize);
+      const shadowPart = shadow
+        ? `:shadowcolor=black@${shadow.opacity.toFixed(2)}:shadowx=${shadow.offset}:shadowy=${shadow.offset}`
+        : '';
+
+      const vf = [
+        `scale=${outW}:${outH}:force_original_aspect_ratio=decrease`,
+        `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`,
+        'setsar=1',
+      ];
+      const tmpFiles = [];
+      try {
+        if (fit.lines.length) {
+          const txtFile = this._writeTempText(fit.lines.join('\n'), tmpFiles);
+          vf.push(
+            `drawtext=textfile='${escapeFilterPath(txtFile)}':expansion=none:fontsize=${fit.fontSize}:line_spacing=${Math.max(2, Math.round(fit.fontSize * 0.16))}:` +
+              `fontcolor=${color}:borderw=${outline}:bordercolor=black@0.85${shadowPart}:` +
+              `x=(w-text_w)/2:y=(h-text_h)*${textY.toFixed(3)}${fontParam}`
+          );
+        }
+        await this.ffmpeg.run(this.ffmpeg.ffmpegPath, [
+          '-i', coverPath,
+          '-vf', vf.join(','),
+          '-frames:v', '1',
+          '-q:v', '2',
+          '-y', outputPath,
+        ]);
+      } finally {
+        for (const f of tmpFiles) { try { if (existsSync(f)) unlinkSync(f); } catch { /* ignore */ } }
+      }
+      return { path: outputPath, layout: 'uploaded_cover', titleText: titleInfo?.text || '' };
+    } catch (err) {
+      console.warn(`[ContentGenerator] 上传封面合成失败，退回使用原图: ${err.message}`);
+      try {
+        copyFileSync(coverPath, outputPath);
+        return { path: outputPath, layout: 'uploaded_cover_raw', titleText: titleInfo?.text || '' };
+      } catch {
+        return { path: null, layout: 'failed', error: err.message };
+      }
     }
   }
 
@@ -1115,534 +1665,722 @@ Output design JSON.`;
    *   flashSeconds 闪前时长(秒)
    *   durationSec 粗剪时长(用于兜底计算)
    */
+  /**
+   * 生成最终成片（2026-12-31 重写）。
+   * 提速：视频(NVENC p1) 与音频(loudnorm/混音 + aac_coder fast) 并行编码，最后 -c copy 封装；
+   *       没有音频处理需求时音频直接 copy 不重编码（原来音频独占 ~11s）。
+   * 修复：标题/封面/尾标智能换行+自适应字号（不再左右被裁）；
+   *       字幕先转带 PlayRes 的 ASS 再烧（字号/MarginV/描边坐标正确，BorderStyle=1 不再黑块/飞出画面）；
+   *       结尾藏带货片段保留原声（以前 concat a=0 把声音丢了）。
+   */
   async _composeFinalVideo(clipPath, titleInfo, subtitleInfo, outputPath, opts = {}) {
-    if (!this.ffmpeg.isAvailable) {
-      throw new Error('ffmpeg not available');
+    if (!this.ffmpeg.isAvailable) throw new Error('ffmpeg not available');
+    const tmpFiles = [];
+    try {
+      return await this._composeFinalVideoRun(clipPath, titleInfo, subtitleInfo, outputPath, opts, tmpFiles);
+    } finally {
+      for (const f of tmpFiles) {
+        try { if (existsSync(f)) unlinkSync(f); } catch { /* ignore */ }
+      }
     }
+  }
 
-    const titleText = escapeDrawtext(titleInfo?.text || '');
+  /** 写一个临时 UTF-8 文本文件给 drawtext 的 textfile 用（多行文字用 textfile 最稳，不怕转义/换行） */
+  _writeTempText(text, tmpFiles) {
+    const dir = join(tmpdir(), 'glb-render-tmp');
+    mkdirSync(dir, { recursive: true });
+    const f = join(dir, `dt_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.txt`);
+    writeFileSync(f, String(text ?? ''), 'utf8');
+    if (Array.isArray(tmpFiles)) tmpFiles.push(f);
+    return f;
+  }
+
+  /**
+   * SRT -> ASS（带明确的 PlayResX/PlayResY = 输出分辨率）。
+   * libass 解析 SRT 时默认 PlayRes 是 384x288，之前 force_style 里的 FontSize / MarginV
+   * 是按像素算的，放到 288 坐标系里会被放大好几倍 —— 用户把「字幕位置」拉到 740px 时
+   * 字幕直接飞出画面（成片里看不到字幕）。转成 ASS 并声明 PlayRes 后，所有数值都是像素。
+   */
+  _srtToAss(srtPath, assPath, width, height) {
+    const raw = readFileSync(srtPath, 'utf8').replace(/^\uFEFF/, '');
+    const blocks = raw.split(/\r?\n\r?\n+/);
+    const toAssTime = (t) => {
+      const m = /(\d+):(\d+):(\d+)[,.](\d+)/.exec(t);
+      if (!m) return '0:00:00.00';
+      return `${Number(m[1])}:${String(m[2]).padStart(2, '0')}:${String(m[3]).padStart(2, '0')}.${String(m[4]).slice(0, 2).padEnd(2, '0')}`;
+    };
+    const events = [];
+    for (const b of blocks) {
+      const lines = b.split(/\r?\n/).filter((l) => l.trim() !== '');
+      const ti = lines.findIndex((l) => l.includes('-->'));
+      if (ti < 0) continue;
+      const [a, z] = lines[ti].split('-->').map((s) => s.trim());
+      const text = lines.slice(ti + 1).join('\\N').replace(/[{}]/g, '').trim();
+      if (!text) continue;
+      events.push(`Dialogue: 0,${toAssTime(a)},${toAssTime(z)},Default,,0,0,0,,${text}`);
+    }
+    const W = width || 720;
+    const H = height || 1280;
+    const fs = Math.max(12, Math.round(H * 0.045));
+    const mv = Math.round(H * 0.06);
+    const ass = [
+      '[Script Info]',
+      'ScriptType: v4.00+',
+      `PlayResX: ${W}`,
+      `PlayResY: ${H}`,
+      'ScaledBorderAndShadow: yes',
+      'WrapStyle: 0',
+      'YCbCr Matrix: TV.709',
+      '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      `Style: Default,Microsoft YaHei,${fs},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,24,24,${mv},1`,
+      '',
+      '[Events]',
+      'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+      ...events,
+      '',
+    ].join('\n');
+    writeFileSync(assPath, ass, 'utf8');
+    return assPath;
+  }
+
+  async _composeFinalVideoRun(clipPath, titleInfo, subtitleInfo, outputPath, opts, tmpFiles) {
+    const rawTitle = String(titleInfo?.text || '');
+    const safeTitle = sanitizeRenderText(rawTitle);
     const subtitlePath = subtitleInfo?.path;
+    const ts = opts.titleFontStyle && typeof opts.titleFontStyle === 'object' ? opts.titleFontStyle : {};
 
-    // Find a Windows font for drawtext
-    const fontFile = this._findFontFile();
-    // fontfile 走专用转义（escapeSubtitlesPath 是给 subtitles= 用的，两处别混）
-    const fontParam = fontFile ? `:fontfile='${escapeFilterPath(fontFile)}'` : '';
-
-    // Build filter complex: 画面处理 + 文字叠加
-    //
-    // 顺序有讲究：zoompan 必须排在最前。
-    // 它会把每帧重采样到 s= 指定的尺寸，放后面会覆盖掉前面 crop/scale 的结果
-    // （实测 404x720 却输出 1280x720）。所以它单独存，最后拼到最前面。
-    const filters = [];
-    const zoomFilters = [];
     const meta = await this.ffmpeg.getMetadata(clipPath).catch(() => ({}));
-    // getMetadata 返回 ffprobe 的原始 JSON：{ streams: [...], format: {...} }。
-    // streams 是**数组**，必须从里面挑出视频流。以前读 meta.stream.width
-    // （单数）永远取不到，静默落回默认 1080x1920 —— 于是所有尺寸判断都是错的：
-    // 16:9 素材被当成竖屏去裁，输出成 3414x1922 这种畸形比例。
     const vStream = (Array.isArray(meta?.streams) ? meta.streams : []).find((s) => s.codec_type === 'video');
+    const aStream = (Array.isArray(meta?.streams) ? meta.streams : []).find((s) => s.codec_type === 'audio');
     const w0 = Number(vStream?.width) || 1080;
     const h0 = Number(vStream?.height) || 1920;
     const dur = Number(opts.durationSec) || Number(meta?.format?.duration) || 0;
+    const fmtDur = Number(meta?.format?.duration) || 0;
+    const vStreamDur = Number(vStream?.duration) || 0;
+    const aStreamDur = Number(aStream?.duration) || 0;
+    const vStart = Number(vStream?.start_time) || 0;
+    const aStart = Number(aStream?.start_time) || 0;
+    // 以视频流时长为主时间轴：容器时长可能包含音频预卷/尾巴，按它裁音频会让音画逐段错位
+    const mainDur = vStreamDur > 0.05 ? vStreamDur : (fmtDur || aStreamDur || dur || 0);
+    // copy 拼接的粗剪视频首帧会晚 ~21ms（AAC priming 对齐），旧粗剪甚至晚 ~1s；
+    // 音频同步裁掉这段起点（配合 aresample async），即使切片缺失无法重建也能把错位压到最小
+    const audioStartTrim = vStart > 0.005 && vStart < 2.5 ? vStart : 0;
+    // 保留源帧率（原来强制 25fps 会丢帧/卡顿，还多一次 fps 重采样）
+    const FPS = (() => {
+      const r = String(vStream?.avg_frame_rate || vStream?.r_frame_rate || '30/1');
+      const [n, d] = r.split('/').map(Number);
+      const fps = d ? n / d : n;
+      return Number.isFinite(fps) && fps >= 15 && fps <= 60 ? Math.round(fps) : 30;
+    })();
 
-    // ── ① 竖屏 / 横屏 ────────────────────────────────────────────
-    //
-    // 竖屏：从宽素材裁中心而不是拉伸。拉伸会把人拉胖,这是最常见的"AI 味"来源。
-    // 横屏：从竖素材加上下黑边（letterbox），同样不拉伸。
-    //
-    // 踩过的坑：pad 的目标尺寸不能小于输入尺寸。竖转横时如果直接
-    // pad=iw:ih*9/16，而 ih*9/16 < ih，ffmpeg 报
-    // "Padded dimensions cannot be smaller than input dimensions" 并整条失败。
-        // 只有显式 false 才算横屏。undefined/null 都按竖屏 —— 桌面端默认出竖屏片，
-    // UI 的开关永远是 true/false，不会传 null。
+    // ── ① 画幅：先算出目标 outW×outH，后面文字换行/字幕 ASS 都要用 ──
+    const filters = [];
+    const zoomFilters = [];
     const wantVertical = opts.vertical !== false;
+    let outW = w0;
+    let outH = h0;
     if (wantVertical) {
       if (w0 > h0) {
-        const cropW = Math.floor((h0 * 9) / 16 / 2) * 2;
-        filters.push(`crop=${cropW}:${h0}:(in_w-${cropW})/2:0`);
+        outW = Math.floor((h0 * 9) / 16 / 2) * 2;
+        outH = h0;
+        filters.push(`crop=${outW}:${outH}:(in_w-${outW})/2:0`);
       } else if (w0 !== h0) {
-        // 非标准比例先等比缩到能塞进 9:16，再 pad 补齐
-        const targetW = Math.floor((h0 * 9) / 16 / 2) * 2;
-        filters.push(`scale=${targetW}:${h0}:force_original_aspect_ratio=decrease,pad=${targetW}:${h0}:(ow-iw)/2:(oh-ih)/2:black`);
+        outW = Math.floor((h0 * 9) / 16 / 2) * 2;
+        outH = h0;
+        if (w0 !== outW) {
+          filters.push(`scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`);
+        }
       }
     } else if (h0 > w0) {
-      // 竖转横：16:9 的宽度 = 高 * 16/9。目标高必须 >= 缩放后的高。
-      const targetW = Math.ceil((h0 * 16) / 9 / 2) * 2;
-      const targetH = Math.ceil((targetW * 9) / 16 / 2) * 2;
-      filters.push(`scale=${targetW}:${targetH}:force_original_aspect_ratio=decrease,pad=${targetW}:${targetH}:(ow-iw)/2:(oh-ih)/2:black`);
+      outW = Math.ceil((h0 * 16) / 9 / 2) * 2;
+      outH = Math.ceil((outW * 9) / 16 / 2) * 2;
+      filters.push(`scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black`);
     }
+    const scaleY = outH / 1920 || 1;
 
     // ── ② 冷开场：开头定格首帧 ──────────────────────────────────
-    // 用 tpad 克隆首帧再裁,比 freeze_frame 兼容性好（老版本 ffmpeg 没有）
     const coldSec = Number(opts.coldOpenSeconds) || (opts.coldOpen ? 1.2 : 0);
-    if (opts.coldOpen && coldSec > 0) {
+    const coldOn = Boolean(opts.coldOpen && coldSec > 0);
+    if (coldOn) {
       filters.push(`tpad=start_mode=clone:start_duration=${coldSec}`);
     }
 
-    // ── ③ 自动变焦：按关键帧分数在能量峰处轻微推近 ────────────────
-    //
-    // 幅度刻意做小（1.0→1.12）。推太猛会晕，而且观众感觉得到"被 AI 处理过"。
-    // 用 zoompan 的 z 表达式按时间区间控制，区间外保持 1.0（不推）。
+    // ── ③ 自动变焦（只对 ≤60s 短视频启用）────────────────────────
+    // 实测 zoompan 在 3 分钟以上长片上会跑飞（输出暴涨、时长多出 8s），且整段极慢。
+    // 长片直接跳过，保证时长准确与出片速度。
     const kf = Array.isArray(opts.keyframes) ? opts.keyframes : [];
-    if (opts.autoZoom && kf.length > 0 && dur > 0) {
-      // 只取分数靠前的峰，最多 3 个；太密会变成幻灯片
+    if (opts.autoZoom && kf.length > 0 && dur > 0 && dur <= 60) {
       const peaks = kf
         .filter((k) => Number.isFinite(Number(k.sec)) && Number(k.sec) > 1 && Number(k.sec) < dur - 1)
         .sort((a, b) => Number(b.score) - Number(a.score))
         .slice(0, 3);
       if (peaks.length > 0) {
-        // z 表达式：每个峰值区间内从 1.0 线性升到 1.12，区间外恒为 1.0
-        //
-        // 不用嵌套 if(gte(t,a,lt(t,b)), ...) —— 逗号会被 ffmpeg 当成滤镜分隔符，
-        // 报 "No such filter: lt"。改成 multiply 累加：各区间的"推进量"相加，
-        // 区间外为 0，天然等于 1.0。重叠时叠加也不会出问题。
-        //
-        // 另外时间变量是 in_time 不是 t（用 t 报 "Undefined constant ..."）。
         const terms = peaks.map((p) => {
           const s = Math.max(0, Number(p.sec) - 1.5);
           const e = Math.min(dur, Number(p.sec) + 1.5);
           const span = Math.max(0.5, e - s);
           return `between(in_time,${s.toFixed(2)},${e.toFixed(2)})*0.12*(in_time-${s.toFixed(2)})/${span.toFixed(2)}`;
         });
-        const zoomExpr = `1+${terms.join('+')}`;
-        // s= 必须是字面数字，而且要用**裁切前**的原始尺寸：
-        // zoompan 会把每帧缩放到 s 指定的尺寸，所以 s 是它的输出尺寸，
-        // 不是上游 crop/scale 之后的尺寸。用裁切后的值会报
-        // "Error while opening encoder - maybe incorrect parameters"。
-        //
-        // 另外时间变量是 in_time 不是 t（用 t 报 "Undefined constant ... in 't-0.3)/1.20,1)'"）。
-        //
-        // 放进 zoomFilters 而不是 filters：它必须排在裁切之前，
-        // 否则输出的原始尺寸会盖掉 crop 的结果（实测 404x720 变回 1280x720）。
         zoomFilters.push(
-          `zoompan=z='${zoomExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${w0}x${h0}:fps=25`
+          `zoompan=z='1+${terms.join('+')}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=${w0}x${h0}:fps=${FPS}`
         );
       }
     }
-    // ── ④ 标题卡 / 顶部标题：样式可配 ──────────────────────────
-    //
-    // 标题有两种形态，选其一（原来是这样，这里保持）：
-    //   标题卡 = 只在开头 cardSec 秒出现的大字
-    //   烧标题 = 全程在顶部的横幅
-    // 样式（字体/字号/颜色/位置/阴影/底板）走 opts.titleFontStyle，
-    // 没给就用各自的默认值 —— 默认值保持和改动前一致，别让老项目出片变形。
-    const ts = opts.titleFontStyle && typeof opts.titleFontStyle === 'object' ? opts.titleFontStyle : {};
-    const titleFontParam = (() => {
-      const f = this._resolveFontFile(ts.font);
-      return f ? `:fontfile='${escapeFilterPath(f)}'` : fontParam;
-    })();
+
+    // ── ④ 标题：智能换行 + 自适应字号（不再单行超出画面被裁）──────
+    const titleAutoWrap = ts.autoWrap !== false;
+    const baseTitlePx = Number(ts.size) > 0 ? Number(ts.size) * scaleY : 36 * scaleY;
+    const titleFit = fitTextBlock(safeTitle, Math.max(10, baseTitlePx), outW * 0.9, {
+      maxLines: 3, autoWrap: titleAutoWrap, minRatio: 0.55,
+    });
     const titleColor = /^#[0-9a-fA-F]{6}$/.test(String(ts.color || '')) ? String(ts.color) : 'white';
     const titleShadow = Number.isFinite(Number(ts.shadow)) ? Math.max(0, Number(ts.shadow)) : 0;
-    // 阴影用 black@不透明度 的 box，比 drawtext 的 shadow 参数可控
     const titleShadowPart = titleShadow > 0 ? `:shadowcolor=black@${Math.min(1, titleShadow / 10).toFixed(2)}:shadowx=2:shadowy=2` : '';
-    // 底板：给了颜色才加。原来是硬编码 #FF6B35@0.8，留空则完全不加。
     const titleBoxPart = (() => {
       const c = String(ts.boxColor || '#FF6B35');
       const o = Number.isFinite(Number(ts.boxOpacity)) ? Math.max(0, Math.min(1, Number(ts.boxOpacity))) : 0.8;
-      return `:box=1:boxcolor=${c}@${o.toFixed(2)}:boxborderw=14`;
+      if (!(o > 0)) return ''; // 底板完全透明就别加 box 了，省一层绘制
+      return `:box=1:boxcolor=${c}@${o.toFixed(2)}:boxborderw=${Math.max(6, Math.round(14 * scaleY))}`;
     })();
-    /** 纵向位置：预设 + 微调。算成绝对像素，供 drawtext 的 y 用 */
-    const titleY = (() => {
+    const titleFontResolved = this._resolveFontFile(ts.font, safeTitle);
+    const titleFontParam = titleFontResolved ? `:fontfile='${escapeFilterPath(titleFontResolved)}'` : '';
+    const titleMarginTop = Math.round(20 * scaleY);
+    const titleMarginBottom = Math.round(140 * scaleY);
+    const titleYExpr = (() => {
       const pos = String(ts.position || 'top');
       const off = Number.isFinite(Number(ts.offsetY)) ? Number(ts.offsetY) : 0;
-      // 参照高度就是画面真实高度
-      const hRef = h0;
-      // 距离（20/40/140）要按画面高度缩放，但 hRef 本身已经是真实像素，
-      // 不能再乘一遍 —— 早先写成 (hRef - 140) * scale，等于把整个画面高度
-      // 又缩了一次。720x1280 的素材算出来 760，看起来在画面中间而不是底部，
-      // 而界面上写着"底部"，用户根本猜不出差在哪。
-      const scale = hRef / 1920 || 1;
-      const offPx = Math.round(off * scale);
-      if (pos === 'bottom') return Math.round(hRef - 140 * scale) + offPx;
-      if (pos === 'middle') return Math.round(hRef / 2 - 40 * scale) + offPx;
-      return Math.round(20 * scale) + offPx;
+      const offPx = Math.round(off * scaleY);
+      const plus = (n) => (n >= 0 ? `+${n}` : `${n}`);
+      if (pos === 'bottom') return `h-text_h-${titleMarginBottom}${plus(offPx)}`;
+      if (pos === 'middle') return `(h-text_h)/2${plus(offPx)}`;
+      return `${titleMarginTop + offPx}`;
     })();
-
+    const titleFile = titleFit.lines.length ? this._writeTempText(titleFit.lines.join('\n'), tmpFiles) : '';
+    const titleBase = titleFile
+      ? `drawtext=textfile='${escapeFilterPath(titleFile)}':expansion=none:fontsize=${titleFit.fontSize}:line_spacing=${Math.max(2, Math.round(titleFit.fontSize * 0.16))}`
+      : '';
     const cardSec = Number(opts.titleCardSeconds) || 1.8;
-    if (opts.titleCard && titleText && cardSec > 0) {
-      const cardSize = Number(ts.size) > 0 ? Math.round(Number(ts.size) * (h0 / 1920 || 1)) : Math.round(64 * (h0 / 1920 || 1));
+    if (opts.titleCard && titleBase && cardSec > 0) {
       filters.push(
-        `drawtext=text='${titleText}':fontsize=${Math.max(12, cardSize)}:fontcolor=${titleColor}${titleShadowPart}:box=1:boxcolor=black@0.55:boxborderw=18:` +
+        `${titleBase}:fontcolor=${titleColor}${titleShadowPart}:box=1:boxcolor=black@0.55:boxborderw=${Math.max(8, Math.round(18 * scaleY))}:` +
         `x=(w-text_w)/2:y=(h-text_h)/2-40:enable='between(t,0,${cardSec})'${titleFontParam}`
       );
     }
-
-    // Title overlay (top center, with colored background box)
-    // 关掉标题时不能留一个空 drawtext —— 那会让 ffmpeg 找不到字体而整条失败。
     const burnTitle = opts.burnTitle !== false;
-    if (burnTitle && titleText && !opts.titleCard) {
-      const s36 = Number(ts.size) > 0 ? Math.round(Number(ts.size) * (h0 / 1920 || 1)) : Math.round(36 * (h0 / 1920 || 1));
+    if (burnTitle && titleBase && !opts.titleCard) {
       filters.push(
-        `drawtext=text='${titleText}':fontsize=${Math.max(10, s36)}:fontcolor=${titleColor}${titleShadowPart}${titleBoxPart}:` +
-        `x=(w-text_w)/2:y=${titleY}${titleFontParam}`
+        `${titleBase}:fontcolor=${titleColor}${titleShadowPart}${titleBoxPart}:` +
+        `x=(w-text_w)/2:y=${titleYExpr}${titleFontParam}`
       );
     }
 
-    // ── ⑤ 字幕：走 ASS force_style，字体/颜色/位置/描边/阴影都能配 ──
-    //
-    // 颜色表示法要注意：ASS 用 &HAABBGGRR（注意是 BGR 不是 RGB），
-    // 直接把 "#RRGGBB" 塞进去会变成另一种颜色 —— 白(#FFFFFF) 恰好一样，
-    // 所以以前只用白色时一直没暴露，换成别的颜色就会发现颜色是错的。
+    // ── ⑤ 字幕：先转 ASS（带 PlayRes=outW×outH）再烧，坐标/字号才正确 ──
     const hasSubtitle = Boolean(subtitlePath && existsSync(subtitlePath));
     if (hasSubtitle) {
       const cs = opts.captionFontStyle && typeof opts.captionFontStyle === 'object' ? opts.captionFontStyle : {};
       const style = String(opts.captionStyle || 'auto');
-      // 字号：旧的 captionSize 优先(向后兼容)，其次新样式里的 size
       const rawSize = Number.isFinite(Number(opts.captionSize)) && Number(opts.captionSize) > 0
         ? Number(opts.captionSize)
         : (Number(cs.size) > 0 ? Number(cs.size) : 0);
-      const size = rawSize > 0 ? Math.round(rawSize * (h0 / 1920 || 1)) : 0;
+      const size = rawSize > 0 ? Math.max(10, Math.round(rawSize * scaleY)) : 0;
 
       const parts = [];
-      if (cs.font) parts.push(`FontName=${sanitizeAssField(cs.font)}`);
+      let subFontFile = '';
+      if (cs.font) {
+        const af = this._assFontFor(cs.font);
+        if (af) {
+          parts.push(`FontName=${sanitizeAssField(af.family)}`);
+          if (af.file) subFontFile = af.file;
+        } else {
+          parts.push(`FontName=${sanitizeAssField(cs.font)}`);
+        }
+      }
       if (size > 0) parts.push(`FontSize=${size}`);
       if (cs.bold) parts.push(`Bold=1`);
-      // &HAABBGGRR
       if (/^#[0-9a-fA-F]{6}$/.test(String(cs.color || ''))) {
         parts.push(`PrimaryColour=&H${assColorFromHex(String(cs.color))}`);
-        // 描边色：跟着字色走会让描边在浅色字上看不见，这里固定黑
         parts.push(`OutlineColour=&H00000000`);
       }
-      // 描边：0 表示不要描边（BorderStyle=1 无边框）
-      const outline = Number.isFinite(Number(cs.outline))
+      // 描边：BorderStyle=1 才是"描边"；原来写成 3 是"不透明底框"，自定义描边时字幕会变成黑块/位置异常
+      const outlineRaw = Number.isFinite(Number(cs.outline))
         ? Math.max(0, Number(cs.outline))
         : (style === 'bold' ? 3 : undefined);
-      if (outline !== undefined) {
-        parts.push(`BorderStyle=${outline > 0 ? 3 : 1}`);
-        parts.push(`Outline=${Math.round(outline)}`);
+      if (outlineRaw !== undefined) {
+        const outlinePx = outlineRaw > 0 ? Math.max(1, Math.round(outlineRaw * scaleY)) : 0;
+        parts.push(`BorderStyle=1`);
+        parts.push(`Outline=${outlinePx}`);
       }
-      // 阴影
-      const shadow = Number.isFinite(Number(cs.shadow)) ? Math.max(0, Number(cs.shadow)) : undefined;
-      if (shadow !== undefined) parts.push(`Shadow=${Math.round(shadow)}`);
-      // 位置：MarginV 是距画面底部的像素，越大越靠上
+      const shadowRaw = Number.isFinite(Number(cs.shadow)) ? Math.max(0, Number(cs.shadow)) : undefined;
+      if (shadowRaw !== undefined) parts.push(`Shadow=${shadowRaw > 0 ? Math.max(1, Math.round(shadowRaw * scaleY)) : 0}`);
+      // MarginV 距底部像素（按 1080p 基准值缩放到实际 outH）
       if (Number.isFinite(Number(cs.marginV)) && Number(cs.marginV) > 0) {
-        parts.push(`MarginV=${Math.round(Number(cs.marginV) * (h0 / 1920 || 1))}`);
+        parts.push(`MarginV=${Math.round(Number(cs.marginV) * scaleY)}`);
       }
-      // 底部底条：BorderStyle=3 + BackColour
+      // 底部底条：BorderStyle=3 不透明框；libass 用 OutlineColour 填框色
       if (cs.box) {
         const op = Number.isFinite(Number(cs.boxOpacity)) ? Math.max(0, Math.min(1, Number(cs.boxOpacity))) : 0.5;
+        const alpha = Math.round((1 - op) * 255).toString(16).toUpperCase().padStart(2, '0');
         parts.push('BorderStyle=3');
-        parts.push(`BackColour=&H${Math.round((1 - op) * 255).toString(16).toUpperCase().padStart(2, '0')}000000`);
+        parts.push(`Outline=${Math.max(2, Math.round(6 * scaleY))}`);
+        parts.push(`OutlineColour=&H${alpha}000000`);
       }
 
+      // SRT -> 带 PlayRes 的 ASS（放到同目录临时文件，compose 结束自动删）
+      let burnSubPath = subtitlePath;
+      if (/\.srt$/i.test(subtitlePath)) {
+        const assPath = join(dirname(subtitlePath), basename(subtitlePath).replace(/\.[^.]+$/, '') + '.burn.ass');
+        try {
+          this._srtToAss(subtitlePath, assPath, outW, outH);
+          tmpFiles.push(assPath);
+          burnSubPath = assPath;
+        } catch (err) {
+          console.warn(`[ContentGenerator] SRT→ASS 失败，回退直烧 SRT：${err.message}`);
+        }
+      }
+      const fontsDirPart = subFontFile ? `:fontsdir='${escapeFilterPath(dirname(subFontFile))}'` : '';
+      const subBase = `subtitles='${escapeSubtitlesPath(burnSubPath)}'${fontsDirPart}`;
       if (parts.length > 0) {
-        filters.push(
-          `subtitles='${escapeSubtitlesPath(subtitlePath)}':force_style='${parts.join(",")}'`
-        );
+        filters.push(`${subBase}:force_style='${parts.join(',')}'`);
       } else if (style === 'bold') {
-        filters.push(
-          `subtitles='${escapeSubtitlesPath(subtitlePath)}':force_style='FontSize=22,PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=3,Outline=3,Shadow=1'`
-        );
+        filters.push(`${subBase}:force_style='FontSize=${Math.max(12, Math.round(22 * scaleY))},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,BorderStyle=1,Outline=3,Shadow=1'`);
       } else {
-        filters.push(`subtitles='${escapeSubtitlesPath(subtitlePath)}'`);
+        filters.push(subBase);
       }
     }
 
     // ── ⑥ 水印 ──────────────────────────────────────────────────
-    const wm = String(opts.watermark || '').trim();
+    const wm = sanitizeRenderText(opts.watermark || '');
     if (wm) {
       const wmText = escapeDrawtext(wm);
+      const wmFont = this._resolveFontFile('', wm);
+      const wmFontParam = wmFont ? `:fontfile='${escapeFilterPath(wmFont)}'` : '';
       filters.push(
-        `drawtext=text='${wmText}':fontsize=22:fontcolor=white@0.7:box=1:boxcolor=black@0.35:` +
-        `x=w-tw-24:y=h-th-24${fontParam}`
+        `drawtext=text='${wmText}':fontsize=${Math.max(12, Math.round(22 * scaleY))}:fontcolor=white@0.7:box=1:boxcolor=black@0.35:` +
+        `x=w-tw-24:y=h-th-24${wmFontParam}`
       );
     }
 
-    const hasVideoFilter = filters.length > 0 || zoomFilters.length > 0;
-    const vf = [...zoomFilters, ...filters].join(',');
-
-    // ── 音频：BGM / 音效 ─────────────────────────────────────────
-    //
-    // 这两项必须走 -filter_complex 而不是 -af：BGM 要和人声混、
-    // 还要在有人声时自动压低（sidechaincompress），单条 -af 表达不了。
-    const bgmPath = String(opts.bgmPath || '').trim();
-    const hasBgm = bgmPath && existsSync(bgmPath);
-    const wantSfx = opts.sfx !== false;
-
-    // ── 拼接素材：封面图(首帧) / 结尾藏带货 ────────────────────────
-    //
-    // 这两项都要走 filter_complex 才能接进正片，因为它们是**额外的输入**，
-    // 而 concat 必须在滤镜图里表达（单条 -vf 只能处理一个输入）。
-    //
-    // 输入索引必须动态分配：0 恒是主片，BGM 可选，封面/藏带货又可选。
-    // 写死索引（比如假定 BGM 一定存在）会在"没 BGM 但有封面"时
-    // 静默拿错流，症状是成片开头插了一段藏带货 —— 极难看出来源。
+    // ── 拼接素材：封面图(仅第 1 帧) / 结尾藏带货（保留原声）────────────
     const coverCfg = opts.coverImage && typeof opts.coverImage === 'object' ? opts.coverImage : null;
     const coverPath = coverCfg && coverCfg.usePath ? String(coverCfg.usePath).trim() : '';
     const hasCover = Boolean(coverPath && existsSync(coverPath));
     if (coverCfg && !hasCover && coverPath) {
       console.warn(`[ContentGenerator] 封面图不存在，已忽略: ${coverPath}`);
     }
-
     const tailCfg = opts.tailVideo && typeof opts.tailVideo === 'object' ? opts.tailVideo : null;
     const tailPath = tailCfg && tailCfg.usePath ? String(tailCfg.usePath).trim() : '';
     const hasTail = Boolean(tailPath && existsSync(tailPath));
     if (tailCfg && !hasTail && tailPath) {
       console.warn(`[ContentGenerator] 藏带货视频不存在，已忽略: ${tailPath}`);
     }
+    let tailMeta = {};
+    if (hasTail) tailMeta = await this.ffmpeg.getMetadata(tailPath).catch(() => ({}));
+    const tailVStream = (Array.isArray(tailMeta?.streams) ? tailMeta.streams : []).find((s) => s.codec_type === 'video');
+    const tailDur = Number(tailVStream?.duration)
+      || Number(tailMeta?.format?.duration)
+      || 0;
+    const tailHasAudio = (Array.isArray(tailMeta?.streams) ? tailMeta.streams : []).some((s) => s.codec_type === 'audio');
+    const coverSec = hasCover ? Number((1 / FPS).toFixed(4)) : 0;
+    const tailTotal = hasTail ? (tailDur > 0 ? tailDur : 3) : 0;
+    // 总时长 = 封面首帧 + 冷开场定格 + 主片 + 藏带货尾巴；音视频两端都按这个值对齐
+    const totalDur = coverSec + (coldOn ? coldSec : 0) + mainDur + tailTotal;
 
-    // 组装 ffmpeg 参数。索引在这里定下来，后面拼接链全靠它。
-    const args = ['-i', clipPath];
-    let inputCount = 1;
-    if (hasBgm) {
-      args.push('-stream_loop', '-1', '-i', bgmPath);
-      inputCount++;
-    }
+    // 封面/尾标文案：同样做换行+自适应，不再左右溢出
+    const baseCoverPx = Number(coverCfg?.textSize) > 0 ? Number(coverCfg.textSize) * scaleY : 46 * scaleY;
+    const coverFit = hasCover
+      ? fitTextBlock(safeTitle, Math.max(14, baseCoverPx), outW * 0.9, {
+          maxLines: 3, autoWrap: coverCfg?.autoWrap !== false, minRatio: 0.55,
+        })
+      : { fontSize: 0, lines: [] };
+    const coverFile = coverFit.lines.length ? this._writeTempText(coverFit.lines.join('\n'), tmpFiles) : '';
+    const tailLabel = hasTail ? sanitizeRenderText(tailCfg?.labelText || '') : '';
+    const baseTailPx = Number(tailCfg?.labelSize) > 0 ? Number(tailCfg.labelSize) * scaleY : 40 * scaleY;
+    const tailFit = tailLabel
+      ? fitTextBlock(tailLabel, Math.max(12, baseTailPx), outW * 0.9, { maxLines: 2, autoWrap: true, minRatio: 0.6 })
+      : { fontSize: 0, lines: [] };
+    const tailTextFile = tailFit.lines.length ? this._writeTempText(tailFit.lines.join('\n'), tmpFiles) : '';
+
+    // ── 视频输入与滤镜图 ─────────────────────────────────────────
+    const videoArgs = ['-i', clipPath];
+    let vInputCount = 1;
     let idxCover = -1;
     if (hasCover) {
-      // -loop 1 把静态图当视频流；-t 给时长。
-      // 这两个开关必须放在 -i **之前**：放后面 ffmpeg 会当成输出时长，
-      // 整条命令的行为就变了（症状是成片长度诡异）。
-      const coverSec = Math.max(0.1, Math.min(10, Number(coverCfg.seconds) || 1.5));
-      args.push('-loop', '1', '-t', String(coverSec), '-i', coverPath);
-      idxCover = inputCount++;
+      // 封面图只作为成片第 1 帧（1/FPS 秒），不额外占时长
+      videoArgs.push('-loop', '1', '-framerate', String(FPS), '-t', String(coverSec), '-i', coverPath);
+      idxCover = vInputCount++;
     }
     let idxTail = -1;
     if (hasTail) {
-      args.push('-i', tailPath);
-      idxTail = inputCount++;
+      videoArgs.push('-i', tailPath);
+      idxTail = vInputCount++;
     }
 
+    const hasVideoFilter = filters.length > 0 || zoomFilters.length > 0;
+    const vf = [...zoomFilters, ...filters].join(',');
     const chains = [];
-    let audioOut = null;
-
-    if (hasBgm) {
-      const vol = Math.max(0, Math.min(1, Number(opts.bgmVolume ?? 0.22)));
-      const bgmIdx = 1;
-      if (opts.duckBgm !== false) {
-        // 人声压低 BGM：sidechaincompress 用人声当旁路信号
-        // threshold 0.03/ratio 8 是实测比较自然的档位 —— 再狠人声会显得闷
-        chains.push(
-          `[${bgmIdx}:a]volume=${vol},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bgmraw]`,
-          `[bgmraw][0:a]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[bgmduck]`
-        );
-        chains.push(`[0:a][bgmduck]amix=inputs=2:duration=first:dropout_transition=0[amixout]`);
-      } else {
-        chains.push(`[${bgmIdx}:a]volume=${vol},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bgmraw]`);
-        chains.push(`[0:a][bgmraw]amix=inputs=2:duration=first:dropout_transition=0[amixout]`);
-      }
-      audioOut = '[amixout]';
-    } else if (opts.bgmPath) {
-      console.warn(`[ContentGenerator] BGM 文件不存在，已忽略: ${opts.bgmPath}`);
-    }
-
-    // 音效：用 ffmpeg 内建的短促提示音（不依赖外部素材文件）
-    // sine 1200Hz / 0.18s，比"叮"更接近爆点提示音
-    let wantSfxHere = false;
-    if (wantSfx) {
-      // 插入点：没给就用能量峰（挑 2 个），都不给就在 3 秒和 8 秒处
-      let sfxAt = Array.isArray(opts.sfxAt) ? opts.sfxAt.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : [];
-      if (sfxAt.length === 0 && dur > 8) sfxAt = [3, 8];
-      sfxAt = sfxAt.slice(0, 4);
-      wantSfxHere = sfxAt.length > 0;
-
-      if (wantSfxHere) {
-        // 每个音效都要从上一步的**新标签**接着混。
-        // label 必须在循环内取：放外面第二次迭代还是 amixout，
-        // 而那个标签已被第一次 amix 消费（一个标签只能被引用一次），
-        // ffmpeg 报 "Stream specifier 'amixout' ... matches no streams"。
-        for (const at of sfxAt) {
-          const ms = Math.round(at * 1000);
-          const label = (audioOut || '[0:a]').replace(/^\[|\]$/g, '');
-          chains.push(
-            `sine=frequency=1200:duration=0.18,volume=0.35,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,adelay=${ms}|${ms}[sfx${ms}]`
-          );
-          chains.push(`[${label}][sfx${ms}]amix=inputs=2:duration=first:dropout_transition=0[amix${ms}]`);
-          audioOut = `[amix${ms}]`;
-        }
-      }
-    }
-
-    // ── 响度标准化（2026-10-21）────────────────────────────
-    // 必须接在所有音频混音（BGM/音效）之后、编码映射之前：
-    //   - audioOut 为 null 时（无 BGM 无音效），主音轨本来是直通 map 的，
-    //     这里补一条 [0:a] 起源的链，让 loudnorm 真正生效；
-    //   - 有 BGM/音效时接着 audioOut 的标签往下走。
-    // loudnorm 单 pass（I=-16 是短视频平台通行的目标响度，TP=-1.5 防 clipping）。
-    // 切片时长几十秒，单 pass 已够稳，双 pass 在这里纯属浪费时间。
-    if (opts.audioNormalize) {
-      const srcLabel = (audioOut || '[0:a]').replace(/^\[|\]$/g, '');
-      chains.push(`[${srcLabel}]loudnorm=I=-16:TP=-1.5:LRA=11,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[aout]`);
-      audioOut = '[aout]';
-    }
-
-    /* ── 视频拼接：封面图(首帧) + 主片 + 藏带货(结尾) ───────────────
-     *
-     * 三个前提，缺一个就会出现"画面尺寸对不上/首帧一闪而过"这类怪问题：
-     *  1. 所有分支必须输出**完全相同**的宽高/帧率/像素格式，
-     *     concat 才肯接。封面图是任意尺寸，必须先 scale+pad 到主片规格。
-     *  2. 只能取藏带货的**画面**（concat 的 a=0）。它的原声会被丢掉 ——
-     *     带货片段通常配自己的音乐，混进来会和正片人声打架。
-     *     音频始终是主片的，衔接才不断。
-     *     副作用（有意为之）：封面帧和藏带货那几秒是**静音**的。
-     *     不加 -shortest 就是为了保住这几秒 —— 加了的话音频会把视频
-     *     截回主片长度，封面和藏带货被静默丢掉（而且不报错）。
-     *     BGM 那边不靠 -shortest 收尾，靠 amix=duration=first 限到主片长度。
-     *  3. 帧率统一成 25（和 zoompan 那边一致），否则 concat 会按第一路的
-     *     帧率算时长，结尾会多出一段静止画面。
-     */
     let videoOut = null;
-    const FPS = 25;
     if (hasCover || hasTail) {
-      // 统一到主片最终画幅。concat 要求各路宽高完全一致，
-      // 所以封面图（任意尺寸）和藏带货（任意尺寸）都要先 scale+pad 到这里。
-      const outW = wantVertical ? Math.floor((h0 * 9) / 16 / 2) * 2 : Math.ceil((h0 * 16) / 9 / 2) * 2;
-      const outH = wantVertical ? h0 : Math.ceil((outW * 9) / 16 / 2) * 2;
-
-      /** 归一化滤镜（不带输出标签），用于拼进某个分支 */
-      const normChain = () =>
-        `scale=${outW}:${outH}:force_original_aspect_ratio=decrease,` +
-        `pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${FPS},format=yuv420p`;
-
-      // 主片：把原本的 -vf 链条搬进 filter_complex
+      const fullNorm = `scale=${outW}:${outH}:force_original_aspect_ratio=decrease,pad=${outW}:${outH}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${FPS},format=yuv420p`;
+      // 主片：画幅已在 ① 处理过，这里只做像素/帧率归一（不再二次 scale+pad，省一层重采样）
       const mainChain = [...zoomFilters, ...filters];
-      chains.push(`[0:v]${mainChain.length ? mainChain.join(',') + ',' : ''}${normChain()}[vmain]`);
-
+      chains.push(`[0:v]setpts=PTS-STARTPTS,${mainChain.length ? mainChain.join(',') + ',' : ''}setsar=1,fps=${FPS},format=yuv420p[vmain]`);
       const parts = [];
       if (hasCover) {
-        // 封面：烧标题文案在**中下位置**（用户要求）。
-        // textY 是 0~1 的相对位置，0.68 ≈ 中下 —— 用相对值而不是绝对像素，
-        // 这样 1080x1920 和 720x1280 的封面图位置一致。
-        const textY = Math.max(0.05, Math.min(0.95, Number(coverCfg.textY ?? 0.68)));
-        const size = Math.max(
-          14,
-          Math.round((Number(coverCfg.textSize) > 0 ? Number(coverCfg.textSize) : 46) * (outH / 1920))
-        );
-        const color = /^#[0-9a-fA-F]{6}$/.test(String(coverCfg.textColor || ''))
-          ? String(coverCfg.textColor)
-          : 'white';
-        const outline = Number(coverCfg.textOutline) > 0 ? Math.round(Number(coverCfg.textOutline)) : 3;
-        const scrim = Math.max(0, Math.min(0.9, Number(coverCfg.scrim ?? 0.25)));
-        const coverFont = this._resolveFontFile(ts.font);
+        const textY = Math.max(0.02, Math.min(0.98, Number(coverCfg?.textY ?? 0.68)));
+        const color = /^#[0-9a-fA-F]{6}$/.test(String(coverCfg?.textColor || '')) ? String(coverCfg.textColor) : 'white';
+        const outline = Number(coverCfg?.textOutline) > 0 ? Math.max(1, Math.round(Number(coverCfg.textOutline) * scaleY)) : Math.max(2, Math.round(3 * scaleY));
+        const coverShadow = coverTextShadowSpec(coverCfg?.textShadow, coverFit.fontSize);
+        const coverShadowPart = coverShadow
+          ? `:shadowcolor=black@${coverShadow.opacity.toFixed(2)}:shadowx=${coverShadow.offset}:shadowy=${coverShadow.offset}`
+          : '';
+        const coverFont = this._resolveFontFile(ts.font, safeTitle);
         const coverFontParam = coverFont ? `:fontfile='${escapeFilterPath(coverFont)}'` : '';
-        const cvf = [normChain()];
-        if (scrim > 0) {
-          // 压一层暗底再写字。浅色封面上白字根本看不清，
-          // 而"看不清"是出片之后才发现的那种问题。
-          cvf.push(`drawbox=x=0:y=0:w=${outW}:h=${outH}:color=black@${scrim.toFixed(2)}:t=fill`);
-        }
-        if (titleText) {
+        const cvf = [fullNorm];
+        if (coverFile) {
           cvf.push(
-            `drawtext=text='${escapeDrawtext(titleText)}':fontsize=${size}:fontcolor=${color}:` +
-              `borderw=${outline}:bordercolor=black@0.85:` +
-              `x=(w-text_w)/2:y=(h-text_h)*${textY.toFixed(3)}${coverFontParam}`
+            `drawtext=textfile='${escapeFilterPath(coverFile)}':expansion=none:fontsize=${coverFit.fontSize}:line_spacing=${Math.max(2, Math.round(coverFit.fontSize * 0.16))}:` +
+            `fontcolor=${color}:borderw=${outline}:bordercolor=black@0.85${coverShadowPart}:` +
+            `x=(w-text_w)/2:y=(h-text_h)*${textY.toFixed(3)}${coverFontParam}`
           );
         }
-        chains.push(`[${idxCover}:v]${cvf.join(',')}[vcover]`);
+        chains.push(`[${idxCover}:v]setpts=PTS-STARTPTS,${cvf.join(',')}[vcover]`);
         parts.push('[vcover]');
       }
       parts.push('[vmain]');
-
       if (hasTail) {
-        const tvf = [normChain()];
-        const label = String(tailCfg.labelText || '').trim();
-        if (label) {
-          const tSize = Math.max(
-            12,
-            Math.round((Number(tailCfg.labelSize) > 0 ? Number(tailCfg.labelSize) : 40) * (outH / 1920))
-          );
-          const tFont = this._resolveFontFile(ts.font);
+        const tvf = [fullNorm];
+        if (tailTextFile) {
+          const tFont = this._resolveFontFile(ts.font, tailLabel);
           const tFontParam = tFont ? `:fontfile='${escapeFilterPath(tFont)}'` : '';
           tvf.push(
-            `drawtext=text='${escapeDrawtext(label)}':fontsize=${tSize}:fontcolor=white:` +
-              `borderw=3:bordercolor=black@0.85:x=(w-text_w)/2:y=h-th-60${tFontParam}`
+            `drawtext=textfile='${escapeFilterPath(tailTextFile)}':expansion=none:fontsize=${tailFit.fontSize}:line_spacing=${Math.max(2, Math.round(tailFit.fontSize * 0.16))}:fontcolor=white:` +
+            `borderw=${Math.max(2, Math.round(3 * scaleY))}:bordercolor=black@0.85:x=(w-text_w)/2:y=h-text_h-${Math.round(60 * scaleY)}${tFontParam}`
           );
         }
-        chains.push(`[${idxTail}:v]${tvf.join(',')}[vtail]`);
+        chains.push(`[${idxTail}:v]setpts=PTS-STARTPTS,${tvf.join(',')}[vtail]`);
         parts.push('[vtail]');
       }
-
-      chains.push(`${parts.join('')}concat=n=${parts.length}:v=1:a=0[vcat]`);
+      const trimTotal = totalDur > 0 ? `,trim=duration=${totalDur.toFixed(3)}` : '';
+      chains.push(`${parts.join('')}concat=n=${parts.length}:v=1:a=0${trimTotal},setpts=PTS-STARTPTS[vcat]`);
       videoOut = '[vcat]';
     }
+    const videoGraph = chains.length ? chains.join(';') : null;
 
-    const filterComplex = chains.length ? chains.join(';') : null;
+    // ── 音频规划：有没有需要重编码的音频处理 ─────────────────────
+    const bgmPath = String(opts.bgmPath || '').trim();
+    const hasBgm = Boolean(bgmPath && existsSync(bgmPath));
+    if (opts.bgmPath && !hasBgm) console.warn(`[ContentGenerator] BGM 文件不存在，已忽略: ${opts.bgmPath}`);
+    const wantSfx = opts.sfx !== false;
+    let sfxAt = Array.isArray(opts.sfxAt) ? opts.sfxAt.map(Number).filter((n) => Number.isFinite(n) && n >= 0) : [];
+    if (wantSfx) {
+      if (sfxAt.length === 0 && dur > 8) sfxAt = [3, 8];
+      sfxAt = sfxAt.slice(0, 4);
+    }
+    const wantSfxHere = wantSfx && sfxAt.length > 0;
+    const wantNormalize = Boolean(opts.audioNormalize);
+    // 纯直通音频：没有任何音频处理、也没有任何会改变时间轴的操作（封面/冷开场/尾巴/自动变焦）→ 才可直接 copy 原声
+    const audioCopyFast = !hasBgm && !wantSfxHere && !wantNormalize && !hasTail && !hasCover && !coldOn && zoomFilters.length === 0;
+    const needAudioEncode = !audioCopyFast && Boolean(aStream || hasBgm || hasTail);
 
-    // 真的什么都不用做才复制。这里必须在算完音效之后判断 ——
-    // 提前判断会把"只开音效"这种只改音频的情况误判成无需处理,
-    // 结果音效被静默丢掉。
-    if (!hasVideoFilter && !hasBgm && !chains.length && !hasCover && !hasTail) {
-      const { copyFileSync } = await import('fs');
+    // 完全无事可做：直接复制粗剪
+    if (!hasVideoFilter && !hasCover && !hasTail && audioCopyFast) {
       copyFileSync(clipPath, outputPath);
       console.log(`[ContentGenerator] No processing requested, copied roughcut: ${outputPath}`);
       return outputPath;
     }
 
-    // 编码器梯子：NVENC（N卡独立单元，不跟 LLM 抢 CUDA）→ QSV（核显）→ CPU x264兜底。
-    // 字幕/drawtext 滤镜仍在 CPU 跑，但编码（最吃算力的部分）走硬件，1080p 能快 5~10 倍。
+    const vTmp = join(dirname(outputPath), `.v_tmp_${process.pid}_${Date.now()}.mp4`);
+    const aTmp = join(dirname(outputPath), `.a_tmp_${process.pid}_${Date.now()}.m4a`);
+    tmpFiles.push(vTmp, aTmp);
+    const videoNeedsEncode = hasVideoFilter || hasCover || hasTail;
+
+    // ── 视频编码（只编画面 -an；NVENC p1 → QSV → x264 梯子）────────
     const ladders = [
-      ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-cq', '23'],
+      ['-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'hq', '-cq', '23'],
       ['-c:v', 'h264_qsv', '-preset', 'medium', '-global_quality', '23'],
       ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23'],
     ];
-    let lastErr = null;
-    for (const enc of ladders) {
-      // 没有画面滤镜时不要带 -vf，否则 ffmpeg 报 "Filtergraph ... was not defined"
-      const encArgs = [...args];
-      if (filterComplex) encArgs.push('-filter_complex', filterComplex);
-      // 有拼接素材时画面已经在 filter_complex 里拼好了，
-      // 绝不能再叠一遍 -vf（那等于对已拼好的画面又处理一次，
-      // 字幕/标题会烧两次，zoompan 也会跑两遍）。
-      if (hasVideoFilter && !videoOut) encArgs.push('-vf', vf);
-      // 画面流：有拼接走 [vcat]，否则映射主片原始流
-      encArgs.push('-map', videoOut || '0:v');
-      // 关键：没有 filter_complex 时，音频必须用原始流映射（0:a:0），
-      // 不能写 [0:a] —— 后者是滤镜图标签，没有滤镜图时 ffmpeg 报
-      // "Output with label '0:a' does not exist in any defined filter graph"。
-      encArgs.push('-map', audioOut || '0:a:0');
-      encArgs.push(
-        ...enc,
-        '-c:a', 'aac',
-        '-b:a', '192k',
-        '-pix_fmt', 'yuv420p',
-        '-y',
-        outputPath
-      );
-      try {
-        await this.ffmpeg.run(this.ffmpeg.ffmpegPath, encArgs);
-        console.log(`[ContentGenerator] Composed with ${enc[1]}: ${outputPath}`);
-        return outputPath;
-      } catch (err) {
-        lastErr = err;
-        // 滤镜错误（字体打不开、drawtext/subtitles 参数写坏）换编码器也没用，
-        // 以前会硬试满 3 档 × 600s 超时才回退，一次失败等于卡 30 分钟。识别出来就立刻放弃。
-        const msg = String(err.message || '');
-        if (/(fontfile|drawtext|subtitles|filter|Invalid data|No such filter)/i.test(msg)) {
-          console.warn(`[ContentGenerator] 滤镜错误，不再试其它编码器：${msg.slice(0, 200)}`);
-          throw err;
+    const encodeVideo = async () => {
+      let lastErr = null;
+      for (const enc of ladders) {
+        const args = [...videoArgs];
+        if (videoGraph) args.push('-filter_complex', videoGraph);
+        // 有拼接素材时画面已在 filter_complex 里拼好，不能再叠 -vf
+        if (hasVideoFilter && !videoOut) args.push('-vf', vf ? `setpts=PTS-STARTPTS,${vf}` : 'setpts=PTS-STARTPTS');
+        args.push('-map', videoOut || '0:v:0');
+        if (totalDur > 0) args.push('-t', totalDur.toFixed(3));
+        args.push('-an', ...enc, '-pix_fmt', 'yuv420p', '-y', vTmp);
+        try {
+          await this.ffmpeg.run(this.ffmpeg.ffmpegPath, args);
+          console.log(`[ContentGenerator] Video encoded with ${enc[1]} → ${basename(vTmp)}`);
+          return;
+        } catch (err) {
+          lastErr = err;
+          const msg = String(err.message || '');
+          if (/(fontfile|drawtext|subtitles|filter|Invalid data|No such filter|filter_complex)/i.test(msg)) {
+            console.warn(`[ContentGenerator] 滤镜错误，不再试其它编码器：${msg.slice(0, 200)}`);
+            throw err;
+          }
+          console.warn(`[ContentGenerator] Encoder ${enc[1]} failed, trying next: ${msg.slice(0, 150)}`);
         }
-        console.warn(`[ContentGenerator] Encoder ${enc[1]} failed, trying next: ${msg.slice(0, 150)}`);
       }
+      throw lastErr || new Error('all encoders failed');
+    };
+
+    // ── 音频编码（独立 ffmpeg，与视频并行；含主声/BGM/音效/响度/封面静音/冷开场静音/藏带货原声）──
+    const encodeAudio = async () => {
+      const audioArgs = ['-i', clipPath];
+      let aIdx = 1;
+      let bgmIdx = -1;
+      let tailIdx = -1;
+      if (hasBgm) { audioArgs.push('-stream_loop', '-1', '-i', bgmPath); bgmIdx = aIdx++; }
+      if (hasTail) { audioArgs.push('-i', tailPath); tailIdx = aIdx++; }
+      const achains = [];
+      const duckBgm = hasBgm && opts.duckBgm !== false;
+      // 主声先归零时间轴：粗剪可能带极小的 AAC priming 偏移，不归零会和视频起点越差越多
+      const audioStartPart = audioStartTrim > 0 ? `atrim=start=${audioStartTrim.toFixed(6)},` : '';
+      if (duckBgm) {
+        achains.push(`[0:a]${audioStartPart}asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,asplit=2[a0mix][a0sc]`);
+      } else {
+        achains.push(`[0:a]${audioStartPart}asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a0mix]`);
+      }
+      let aOut = '[a0mix]';
+      if (hasBgm) {
+        const vol = Math.max(0, Math.min(1, Number(opts.bgmVolume ?? 0.22)));
+        achains.push(`[${bgmIdx}:a]asetpts=PTS-STARTPTS,volume=${vol},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo[bgmraw]`);
+        if (duckBgm) {
+          achains.push(`[bgmraw][a0sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[bgmduck]`);
+          achains.push(`[a0mix][bgmduck]amix=inputs=2:duration=first:dropout_transition=0[amixout]`);
+        } else {
+          achains.push(`[a0mix][bgmraw]amix=inputs=2:duration=first:dropout_transition=0[amixout]`);
+        }
+        aOut = '[amixout]';
+      }
+      if (wantSfxHere) {
+        for (const at of sfxAt) {
+          const ms = Math.round(at * 1000);
+          const label = (aOut || '[a0mix]').replace(/^\[|\]$/g, '');
+          achains.push(
+            `sine=frequency=1200:duration=0.18,volume=0.35,aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,adelay=${ms}|${ms}[sfx${ms}]`
+          );
+          achains.push(`[${label}][sfx${ms}]amix=inputs=2:duration=first:dropout_transition=0[amix${ms}]`);
+          aOut = `[amix${ms}]`;
+        }
+      }
+      if (wantNormalize) {
+        const srcLabel = (aOut || '[a0mix]').replace(/^\[|\]$/g, '');
+        achains.push(`[${srcLabel}]loudnorm=I=-16:TP=-1.5:LRA=11,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[aout]`);
+        aOut = '[aout]';
+      }
+      // 主声归一到 48k 立体声并裁/补到【视频主片时长】，保证与画面逐帧对齐
+      const mainLabel = aOut || '[a0mix]';
+      const mainDurPart = mainDur > 0 ? `,apad,atrim=duration=${mainDur.toFixed(3)}` : '';
+      achains.push(`${mainLabel}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo${mainDurPart},asetpts=N/SR/TB[amain]`);
+      const audioParts = [];
+      if (hasCover) {
+        // 封面 1 帧（coverSec 秒）对应静音，保证主声与画面零偏移
+        achains.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${coverSec.toFixed(4)},asetpts=N/SR/TB[acover]`);
+        audioParts.push('[acover]');
+      }
+      if (coldOn) {
+        // 冷开场视频 tpad 定格 coldSec 秒，音频必须同步补等长静音，否则整片音画会提前 coldSec 秒
+        achains.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${coldSec.toFixed(3)},asetpts=N/SR/TB[acold]`);
+        audioParts.push('[acold]');
+      }
+      audioParts.push('[amain]');
+      if (hasTail) {
+        const td = tailTotal;
+        if (tailHasAudio) {
+          // 2026-12-31：藏带货保留原声（之前 concat a=0 把声音丢了）
+          achains.push(`[${tailIdx}:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad,atrim=duration=${td.toFixed(3)},asetpts=N/SR/TB[atail]`);
+        } else {
+          achains.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${td.toFixed(3)},asetpts=N/SR/TB[atail]`);
+        }
+        audioParts.push('[atail]');
+      }
+      let aMix = '[amain]';
+      if (audioParts.length > 1) {
+        achains.push(`${audioParts.join('')}concat=n=${audioParts.length}:v=0:a=1[amixed]`);
+        aMix = '[amixed]';
+      }
+      // 最终再按总时长统一裁/补一次：和视频端 trim 到同一个 totalDur，避免容器时长差造成尾部漂移
+      const totalDurPart = totalDur > 0 ? `,apad,atrim=duration=${totalDur.toFixed(3)}` : '';
+      achains.push(`${aMix}aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo${totalDurPart},asetpts=N/SR/TB[aoutfinal]`);
+      await this.ffmpeg.run(this.ffmpeg.ffmpegPath, [
+        ...audioArgs,
+        '-filter_complex', achains.join(';'),
+        '-map', '[aoutfinal]',
+        '-vn',
+        '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+        ...(totalDur > 0 ? ['-t', totalDur.toFixed(3)] : []),
+        '-y', aTmp,
+      ], 600000);
+      console.log('[ContentGenerator] Audio encoded (fast coder, parallel)');
+    };
+
+    // 并行跑视频与音频编码（两条 ffmpeg 互不依赖）
+    const jobs = [];
+    if (videoNeedsEncode) jobs.push(encodeVideo());
+    if (needAudioEncode) jobs.push(encodeAudio());
+    if (jobs.length) await Promise.all(jobs);
+
+    // ── 封装：视频 + 音频 -c copy 进最终 mp4 ─────────────────────
+    const videoSrc = videoNeedsEncode ? vTmp : clipPath;
+    const muxArgs = ['-i', videoSrc];
+    if (needAudioEncode) {
+      muxArgs.push('-i', aTmp);
+      muxArgs.push('-map', '0:v:0', '-map', '1:a:0');
+    } else if (aStream || audioCopyFast) {
+      // 音频直通：从粗剪复制原声（零重编码）
+      if (videoSrc === clipPath) {
+        copyFileSync(clipPath, outputPath);
+        console.log(`[ContentGenerator] No processing needed, copied roughcut: ${outputPath}`);
+        return outputPath;
+      }
+      muxArgs.push('-i', clipPath);
+      muxArgs.push('-map', '0:v:0', '-map', '1:a:0?');
     }
-    throw lastErr || new Error('all encoders failed');
+    if (totalDur > 0) muxArgs.push('-t', totalDur.toFixed(3));
+    muxArgs.push('-c', 'copy', '-movflags', '+faststart', '-y', outputPath);
+    await this.ffmpeg.run(this.ffmpeg.ffmpegPath, muxArgs, 600000);
+
+    // 成片交付前强制量一次时间轴：起点/时长偏差超过阈值就按较短轨裁齐并告警，绝不静默交付音画错位片
+    try {
+      const outMeta = await this.ffmpeg.getMetadata(outputPath);
+      const streams = Array.isArray(outMeta?.streams) ? outMeta.streams : [];
+      const ov = streams.find((s) => s.codec_type === 'video');
+      const oa = streams.find((s) => s.codec_type === 'audio');
+      if (ov && oa) {
+        const ovStart = Number(ov.start_time) || 0;
+        const oaStart = Number(oa.start_time) || 0;
+        const ovDur = Number(ov.duration) || 0;
+        const oaDur = Number(oa.duration) || 0;
+        if (Math.abs(ovStart - oaStart) > 0.12 || Math.abs(ovDur - oaDur) > 0.25) {
+          console.warn(`[ContentGenerator] 成片音画时间轴异常：v=${ovDur.toFixed(3)}s@${ovStart.toFixed(3)} a=${oaDur.toFixed(3)}s@${oaStart.toFixed(3)}（预期 ${totalDur.toFixed(3)}s）`);
+          const minDur = Math.min(ovDur || totalDur, oaDur || totalDur);
+          if (minDur > 0.1) {
+            const fixTmp = outputPath + '.syncfix.mp4';
+            await this.ffmpeg.run(this.ffmpeg.ffmpegPath, [
+              '-i', outputPath,
+              '-map', '0:v:0', '-map', '0:a:0',
+              '-c', 'copy', '-t', minDur.toFixed(3),
+              '-movflags', '+faststart', '-y', fixTmp,
+            ], 600000);
+            copyFileSync(fixTmp, outputPath);
+            try { unlinkSync(fixTmp); } catch { /* ignore */ }
+            console.warn(`[ContentGenerator] 已按较短轨裁齐成片时长到 ${minDur.toFixed(3)}s`);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn(`[ContentGenerator] 成片时间轴校验失败（保留成片）: ${err.message}`);
+    }
+    console.log(`[ContentGenerator] Composed (parallel A/V) → ${outputPath}`);
+    return outputPath;
   }
 
   /**
    * Find a usable TrueType font on Windows for ffmpeg drawtext.
    */
-   _findFontFile() {
+  _findFontFile() {
     // 2026-09-24：以前硬编码 C:/Windows/Fonts，系统盘不是 C、或者字体被精简掉的机器上
     // 会全部落空返回 null → drawtext 拿不到 fontfile，依赖 fontconfig（ffmpeg-static 通常没有）
     // → 成片直接失败，然后被降级成没标题没字幕的副本。改为按 SystemRoot 拼 + 多几个候选。
     return this._resolveFontFile() || null;
-   }
+  }
+
+  /** 纯 ASCII 字体缓存目录（放 LOCALAPPDATA 下，路径不含中文/空格更稳） */
+  _fontCacheDir() {
+    const base = process.env.LOCALAPPDATA || process.env.APPDATA || tmpdir();
+    const dir = join(base, 'GLBStudio', 'font-cache');
+    try { mkdirSync(dir, { recursive: true }); } catch { /* 建不了就让调用方失败 */ }
+    return dir;
+  }
+
+  _isAsciiPath(p) {
+    return /^[\x20-\x7E]+$/.test(String(p || ''));
+  }
 
   /**
-   * 按字体名解析出一个真实的字体文件路径。
-   *
-   * 用户在出片选项里能挑字体,但 drawtext 只认文件路径 ——
-   * 所以这里把"微软雅黑"这种显示名映射到 Fonts 目录下的实际文件。
-   * 映射表覆盖常见中文字体;找不到就回退到默认候选,而不是返回 null
-   * (返回 null 会让 drawtext 依赖 fontconfig,那在 ffmpeg-static 上通常没有,
-   *  结果是整条成片失败)。
-   *
-   * @param {string} [name] 界面上的字体显示名,如 "微软雅黑"
-   * @returns {string|null}
+   * 把字体复制到纯 ASCII 路径再交给 ffmpeg。
+   * 实机踩坑：剪映下载的字体在 `.../后现代体.otf` 这类中文路径下，
+   * ffmpeg 的 FreeType 在 Windows 上打不开 → 字体回退 fontconfig 默认字体 → 中文全变「□」。
+   * 用路径+大小+mtime 算 hash 当文件名，换字体/更新字体会自动重新复制。
    */
-  _resolveFontFile(name = '') {
-    const want = String(name || '').trim();
+  _cacheFontFile(file) {
+    const st = statSync(file);
+    const ext = (extname(file) || '.ttf').toLowerCase();
+    const key = createHash('sha1').update(`${file}|${st.size}|${st.mtimeMs}`).digest('hex').slice(0, 12);
+    const dest = join(this._fontCacheDir(), `f_${key}${ext}`);
+    if (!existsSync(dest) || statSync(dest).size !== st.size) {
+      copyFileSync(file, dest);
+    }
+    return dest;
+  }
+
+  /**
+   * 剪映字体目录扫描：用户自己下载的字体（Resources/Font/*.ttf|otf）
+   * + 剪映模板缓存里常见的中文字体（AITextTemplate/Resource/<id>/*.ttf|otf）。
+   * 返回 { 展示名: { file, family } }，展示名同时支持带「剪映·」前缀。
+   */
+  _jianyingFontCatalog() {
+    if (this._jyFontCatalog) return this._jyFontCatalog;
+    const map = {};
+    const local = process.env.LOCALAPPDATA || '';
+    const roots = [
+      join(local, 'JianyingPro', 'User Data', 'Resources', 'Font'),
+      join(local, 'JianyingPro', 'User Data', 'Cache', 'AITextTemplate', 'Resource'),
+    ];
+    const walk = (dir, depth) => {
+      let ents = [];
+      try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const ent of ents) {
+        if (ent.name === '__MACOSX' || ent.name.startsWith('.')) continue;
+        const full = join(dir, ent.name);
+        if (ent.isDirectory()) { if (depth < 3) walk(full, depth + 1); continue; }
+        if (!/\.(ttf|otf|ttc)$/i.test(ent.name)) continue;
+        const base = basename(ent.name, extname(ent.name));
+        const alias = JIANYING_FONT_ALIASES[base] || (/[\u4e00-\u9fff]/.test(base) ? base : '');
+        if (!alias) continue;
+        let size = 0;
+        try { size = statSync(full).size; } catch { continue; }
+        // 小于 300KB 的基本都是纯拉丁字体，中文必然缺字，直接不收录
+        if (size < 300 * 1024) continue;
+        const entry = { file: full, family: readFontFamilyName(full) || alias };
+        map[alias] = entry;
+        map[`剪映·${alias}`] = entry;
+      }
+    };
+    roots.forEach((r) => walk(r, 0));
+    this._jyFontCatalog = map;
+    return map;
+  }
+
+  /**
+   * 按字体名解析出一个真实的字体文件路径（可直接给 drawtext 的 fontfile）。
+   *
+   * @param {string} [name] 界面上的字体显示名，如 "微软雅黑" / "剪映·后现代体"
+   * @param {string} [text] 要渲染的文案；含中文时禁止落到纯拉丁字体（否则整行豆腐块）
+   */
+  _resolveFontFile(name = '', text = '') {
+    const raw = String(name || '').trim();
+    const want = raw.replace(/^剪映[·・.\-]?/, '');
+    const cjk = hasCJK(text);
+
+    // 1) 剪映字体（用户下载的 + 模板缓存中文字体）
+    if (want) {
+      const jy = this._jianyingFontCatalog();
+      const hit = jy[raw] || jy[want];
+      if (hit?.file && existsSync(hit.file)) {
+        try { return this._isAsciiPath(hit.file) ? hit.file : this._cacheFontFile(hit.file); }
+        catch { return hit.file; }
+      }
+    }
+
+    // 2) 系统字体
     const root = (process.env.SystemRoot || 'C:////Windows').replace(/[\\/]+$/, '');
-    // 显示名 -> 文件名。多个候选按顺序试(不同系统版本带的字体不一样)
     const FONT_MAP = {
       '微软雅黑': ['msyhbd.ttc', 'msyh.ttc'],
       '微软雅黑粗体': ['msyhbd.ttc'],
@@ -1650,38 +2388,59 @@ Output design JSON.`;
       '宋体': ['simsun.ttc', 'simsun.ttf'],
       '楷体': ['simkai.ttf'],
       '仿宋': ['simfang.ttf'],
-      '思源黑体': ['SourceHanSansSC-Regular.otf', 'NotoSansSC-Regular.otf'],
+      '思源黑体': ['NotoSansSC-VF.ttf', 'SourceHanSansSC-Regular.otf', 'NotoSansSC-Regular.otf'],
       '苹方': ['PingFang.ttc'],
-      '思源宋体': ['SourceHanSerifSC-Regular.otf', 'NotoSerifSC-Regular.otf'],
+      '思源宋体': ['NotoSerifSC-VF.ttf', 'SourceHanSerifSC-Regular.otf', 'NotoSerifSC-Regular.otf'],
       'Arial': ['arial.ttf', 'arialbd.ttf'],
       'Times New Roman': ['times.ttf'],
       'Segoe UI': ['segoeui.ttf', 'segoeuib.ttf'],
       'Impact': ['impact.ttf']
     };
-    // 选中字体 -> 可用文件。找不到就退回通用候选(微软雅黑->黑体->Arial)
-    const candidates = want
+    // 中文文案选了纯拉丁字体 → 忽略该选择，走默认中文字体
+    const wantUsable = want && !(cjk && LATIN_ONLY_FONTS.has(want));
+    const candidates = wantUsable
       ? [...(FONT_MAP[want] || []), ...FONT_MAP['微软雅黑'], 'arial.ttf']
-      : ['msyhbd.ttc', 'msyh.ttc', 'simhei.ttf', 'simsun.ttc', 'msyh.ttf', 'arial.ttf', 'segoeui.ttf'];
+      : ['msyhbd.ttc', 'msyh.ttc', 'simhei.ttf', 'simsun.ttc', 'msyh.ttf', 'NotoSansSC-VF.ttf', 'arial.ttf', 'segoeui.ttf'];
     for (const n of candidates) {
       const p = `${root}/Fonts/${n}`;
       if (existsSync(p)) return p;
     }
-    if (want) {
-      console.warn(`[ContentGenerator] 找不到字体「${want}」，回退默认字体`);
-    }
+    if (want && !wantUsable) console.warn(`[ContentGenerator] 字体「${want}」不含中文字形，已回退默认中文字体`);
+    else if (raw) console.warn(`[ContentGenerator] 找不到字体「${raw}」，回退默认字体`);
     return null;
   }
 
-  /** 列出系统里可用的字体(界面下拉用)。读 Fonts 目录,只报认得出的 */
-  listAvailableFonts() {
-    const root = (process.env.SystemRoot || 'C:////Windows').replace(/[\\/]+$/, '');
-    const out = [];
-    try {
-      for (const f of readdirSync(`${root}/Fonts`)) {
-        if (/\.(ttf|ttc|otf)$/i.test(f)) out.push(f);
+  /**
+   * 字幕（libass）用的字体：返回 { family, file }。
+   * - 剪映字体：复制到 ASCII 缓存目录（同时作为 subtitles 的 fontsdir），FontName 用字体内部家族名。
+   * - 系统字体：映射成 ASS 认识的家族名（Microsoft YaHei / SimHei ...）。
+   */
+  _assFontFor(name = '') {
+    const raw = String(name || '').trim();
+    if (!raw) return null;
+    const want = raw.replace(/^剪映[·・.\-]?/, '');
+    const jy = this._jianyingFontCatalog();
+    const hit = jy[raw] || jy[want];
+    if (hit?.file && existsSync(hit.file)) {
+      try {
+        return { family: hit.family || want, file: this._cacheFontFile(hit.file) };
+      } catch {
+        return { family: hit.family || want, file: '' };
       }
-    } catch { /* 读不到就返回空,界面下拉留空即可 */ }
-    return out;
+    }
+    if (ASS_SYSTEM_FAMILY[raw]) return { family: ASS_SYSTEM_FAMILY[raw], file: '' };
+    if (ASS_SYSTEM_FAMILY[want]) return { family: ASS_SYSTEM_FAMILY[want], file: '' };
+    return null;
+  }
+
+  /** 列出可用的字体名（界面/接口用）：系统常见字体 + 剪映字体 */
+  listAvailableFonts() {
+    const out = new Set();
+    for (const n of ['微软雅黑', '微软雅黑粗体', '黑体', '宋体', '楷体', '仿宋', '思源黑体', '思源宋体', 'Arial', 'Segoe UI', 'Impact']) out.add(n);
+    for (const k of Object.keys(this._jianyingFontCatalog())) {
+      if (k.startsWith('剪映·')) out.add(k);
+    }
+    return [...out];
   }
 
   // ─── Helpers ───

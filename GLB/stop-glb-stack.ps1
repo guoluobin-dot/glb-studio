@@ -56,12 +56,32 @@ foreach ($p in $targets) {
 #    llama-server 是 Ollama 每次请求拉起的 worker；中止/超时的请求会留下
 #    僵尸进程，几个就能把整块显存吃光，之后每次推理都 CUDA OOM，而
 #    健康检查仍然显示正常 —— 所以这里必须连它一起清。
-foreach ($name in @('llama-server', 'ollama')) {
-    $procs = Get-Process -Name $name -ErrorAction SilentlyContinue
-    if ($procs) {
-        $procs | Stop-Process -Force
-        $stopped += "$name ($($procs.Count) 个进程)"
+#    2027-01-01：本地模型已由 LocModel 托管，它的 llama-server.exe 同名且
+#    常驻 8686；误杀会让顶栏「本地模型」变红并重新加载几十秒。只清非 LocModel
+#    的残留 worker，保留正在服务 LocModel 的进程。
+$locModelPids = @()
+$lmConn = Get-NetTCPConnection -LocalPort 8686 -State Listen -ErrorAction SilentlyContinue
+if ($lmConn) { $locModelPids = @($lmConn.OwningProcess | Select-Object -Unique) }
+$llamaProcs = Get-CimInstance Win32_Process -Filter "Name='llama-server.exe'" -ErrorAction SilentlyContinue
+$killedWorkers = 0
+$keptWorkers = 0
+foreach ($p in @($llamaProcs)) {
+    $cmd = [string]$p.CommandLine
+    if (($locModelPids -contains $p.ProcessId) -or ($cmd -match 'LocModelData') -or ($cmd -match '--port\s+8686')) {
+        $keptWorkers++
+        continue
     }
+    try {
+        Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop
+        $killedWorkers++
+    } catch {}
+}
+if ($killedWorkers -gt 0) { $stopped += "llama-server 残留 worker ($killedWorkers 个)" }
+if ($keptWorkers -gt 0) { Write-Host "   [保留] LocModel 本地模型进程 ($keptWorkers 个)，停止 GLB 不影响本地模型" }
+$ollamaProcs = Get-Process -Name 'ollama' -ErrorAction SilentlyContinue
+if ($ollamaProcs) {
+    $ollamaProcs | Stop-Process -Force
+    $stopped += "ollama ($($ollamaProcs.Count) 个进程)"
 }
 
 # 4) 保险：Hermes 端口还在占用的话，说明有漏网的进程占了它

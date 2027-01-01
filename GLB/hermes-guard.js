@@ -287,13 +287,27 @@ function readWindowsProxy() {
 	}
 }
 
+/**
+ * Hermes 的输出落盘。以前 stdio:'ignore'，Hermes 拉起后崩了完全没痕迹，
+ * 只看得到"90s 内未就绪"，排查只能靠猜；改成追加到 data/hermes-launch.log。
+ */
+function hermesLogStdio() {
+	try {
+		const logFile = path.join(HERMES_DIR, 'data', 'hermes-launch.log');
+		const fd = fs.openSync(logFile, 'a');
+		return ['ignore', fd, fd];
+	} catch {
+		return 'ignore';
+	}
+}
+
 function launchHermes() {
 	log('[守护] Hermes 探不到，正在拉起…');
 	try {
 		const child = spawn(NODE_EXE, ['src/hermes.js'], {
 			cwd: HERMES_DIR,
 			detached: true,
-			stdio: 'ignore',
+			stdio: hermesLogStdio(),
 			windowsHide: true,
 			// 代理要"两样一起"给，缺一样就等于没配：
 			//   NODE_USE_ENV_PROXY=1  开启"读环境变量代理"的能力（只在进程启动时解析一次）
@@ -322,7 +336,11 @@ function launchOllama() {
 			windowsHide: true,
 			// 与 start-glb.cmd 保持一致：模型目录必须指到 D:\GLB\Ollama\models，
 			// 否则 Ollama 会去读默认的 %USERPROFILE%\.ollama\models，那里是空的。
-			env: { ...process.env, OLLAMA_MODELS: path.join(OLLAMA_DIR, 'models') },
+			//
+			// 2026-12-29：一次只常驻一个模型。实测 8GB 卡上 gemma4-e4b(3.3GB) 还与
+			// qwen3.5-4b/9b 同时驻留时，新模型被挤到 CPU，4B 从 60 tok/s 掉到 2~3 tok/s；
+			// 切换模型时先卸载旧的，慢的只是一次加载（~10s），推理始终全速。
+			env: { ...process.env, OLLAMA_MODELS: path.join(OLLAMA_DIR, 'models'), OLLAMA_MAX_LOADED_MODELS: '1' },
 		});
 		child.on('exit', (code, sig) => {
 			// 以前这里完全不看结果：bind 失败也是 code=1 秒退，
@@ -414,7 +432,22 @@ async function waitOllamaReady(maxMs) {
 	}
 }
 
+// 2026-12-30: 本地模型已交给 LocModel（OpenAI 兼容 API，8686）托管，Ollama(11434) 不再参与推理。
+// 读 Hermes 配置判断：apiMode=openai/locmodel 或 baseUrl 指向 :8686 → 跳过 Ollama 看护（不探、不拉、不杀）。
+function localEngineIsLocModel() {
+	try {
+		const cfg = JSON.parse(fs.readFileSync(path.join(HERMES_DIR, 'config', 'default.json'), 'utf8'));
+		const ol = (cfg && cfg.ollama) ? cfg.ollama : {};
+		const mode = String(ol.apiMode || '').toLowerCase();
+		const base = String(ol.baseUrl || '');
+		return mode === 'openai' || mode === 'locmodel' || /:8686(?:\/|$)/.test(base);
+	} catch (e) {
+		return false;
+	}
+}
+
 async function ensureOllama() {
+	if (localEngineIsLocModel()) return;
 	const { up, models, why } = await probeOllama();
 	// 同 Hermes：本机 socket 资源不足时不碰 Ollama，否则会把健康的进程杀掉重拉
 	if (!up && why === 'local-resource') {

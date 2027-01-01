@@ -25,6 +25,7 @@ import { SentenceCutter } from '../analyzer/sentence-cutter.js';
 import { DeepAnalyzer } from '../analyzer/deep-analyzer.js';
 import { LiveAnalyzer } from '../analyzer/live-analyzer.js';
 import { loadLexicon } from '../analyzer/term-corrector.js';
+import { learnStyleGuide, getStyleGuide, styleGuidePrompt, styleExemplarsPrompt, ensureStyleGuide, hitLibraryFingerprint, editPrefsFromArchive, editLearningPrompt, collectEditLearning, isStyleGuideLearning } from '../memory/style-guide.js';
 import { buildConfusables, extractAppellations, suggestCorrections, buildAnchors } from '../analyzer/hotword-suggest.js';
 // 打回重剪链路已下线：describeTextless / charRangeToTime / normalizeRanges 只服务于
 // 审片台（review-packet）与打回分支的 textCuts，两处都已删除，故不再引入。
@@ -200,39 +201,132 @@ function isJunkSentence(text) {
   return false;
 }
 
+/**
+ * 审片偏好打分器（2027-01-01 接入）：
+ *   cutOpenings  用户亲手删掉过的开头（前 6 字聚类）→ 句首命中 -2
+ *   cutPhrases   用户亲手删掉过的句子               → 与句子共享 4~6 字连续片段 -2
+ *   keepSamples  用户明确保留过的句子               → 与句子共享 ≥8 字连续片段 +1
+ * 只改分数、不直接删句；不传偏好（老调用方/单测）时 active=false，分数与旧实现逐位一致。
+ */
+function buildEditPrefs(prefs) {
+  const flat = (t) => String(t || '').replace(/\s+/g, '');
+  const cutOpenings = (prefs?.cutOpenings || []).map(flat).filter((t) => t.length >= 2).slice(0, 40);
+  const cutPhrases = (prefs?.cutPhrases || []).map(flat).filter((t) => t.length >= 4).slice(0, 60);
+  const keepPhrases = (prefs?.keepSamples || []).map(flat).filter((t) => t.length >= 6).slice(0, 60);
+  const active = !!(cutOpenings.length || cutPhrases.length || keepPhrases.length);
+  // 两句是否共享至少 n 个连续字符（从较短的那句滑窗，够用且便宜）
+  const shares = (a, b, n) => {
+    const [s, l] = a.length <= b.length ? [a, b] : [b, a];
+    if (s.length < n) return false;
+    for (let i = 0; i <= s.length - n; i++) if (l.includes(s.slice(i, i + n))) return true;
+    return false;
+  };
+  const judge = (text) => {
+    const f = flat(text);
+    let delta = 0, cutHit = false, keepHit = false;
+    for (const op of cutOpenings) if (f.startsWith(op)) { delta -= 2; cutHit = true; break; }
+    if (!cutHit) for (const cp of cutPhrases) if (shares(f, cp, Math.max(4, Math.min(6, cp.length)))) { delta -= 2; cutHit = true; break; }
+    for (const kp of keepPhrases) if (shares(f, kp, 8)) { delta += 1; keepHit = true; break; }
+    return { delta, cutHit, keepHit };
+  };
+  return { active, judge };
+}
+
 function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts = {}) {
   const interactionClean = opts.interactionClean !== false;
   // 连麦/音乐保留：false 时把"纯闲聊/无教学价值"的句子也剔掉（连麦对话、场外闲聊）
   const keepExtra = opts.keepExtra !== false;
   // 重复话去除：false 时只做整句复述的严格去重，语义级重复全部保留
   const dedupRepeat = opts.dedupRepeat !== false;
-  const kwHit = (text) => {
-    let score = 0, hits = [];
-    for (const { kw, w, theme } of themeKws || []) {
-      if (text.includes(kw)) { score += w * 2; hits.push(theme); }
+  // 审片偏好打分器（不传偏好时恒不生效）；typeof 保护：单测会把本函数抽出来用 new Function 执行，只注入 isJunkSentence
+  const editScorer = (typeof buildEditPrefs === 'function' && opts.editPrefs) ? buildEditPrefs(opts.editPrefs) : { active: false, judge: null };
+  // 同一关键词常挂在多个主题下：判定时每个词只扫一次，计分仍按原主题条目顺序累加，
+  // 保证浮点加法的结果与原实现逐位一致（Math.round 边界不能变）。
+  const kwMatchers = [];
+  const kwSeen = new Map();
+  const kwEntries = [];
+  for (const { kw, w, theme } of themeKws || []) {
+    let mi = kwSeen.get(kw);
+    if (mi === undefined) {
+      mi = kwMatchers.length;
+      kwSeen.set(kw, mi);
+      kwMatchers.push(kw);
     }
-    return { score, hits: [...new Set(hits)] };
+    kwEntries.push({ mi, w2: w * 2, theme });
+  }
+  const kwStamp = new Int32Array(kwMatchers.length);
+  let kwEpoch = 0;
+  const kwHit = (text) => {
+    if (++kwEpoch > 0x3fffffff) { kwStamp.fill(0); kwEpoch = 1; }
+    for (let i = 0; i < kwMatchers.length; i++) {
+      if (text.includes(kwMatchers[i])) kwStamp[i] = kwEpoch;
+    }
+    let score = 0;
+    const hits = [];
+    const hitSeen = new Set();
+    for (let i = 0; i < kwEntries.length; i++) {
+      const e = kwEntries[i];
+      if (kwStamp[e.mi] !== kwEpoch) continue;
+      score += e.w2;
+      if (!hitSeen.has(e.theme)) { hitSeen.add(e.theme); hits.push(e.theme); }
+    }
+    return { score, hits };
   };
   const TEACH = ['怎么', '如何', '方法', '练', '教学', '示范', '注意', '重点', '其实', '正确', '错误', '技巧', '要点', '步骤', '原因', '区别', '讲解', '干货', '发音', '气息', '共鸣', '音准', '节奏'];
   const EMOTE = ['真的', '特别', '一定', '千万', '必须', '绝对', '最重要', '错了', '对了', '！', '!'];
   // 句首连接词：这种句子离了前文就没头（"然后…"单独出现就是半截话）
   const CONNECTOR = ['然后', '但是', '所以', '而且', '因为', '接着', '另外', '就是说', '接下来', '那么'];
-  const hookSim = (text) => (hooks || []).some((h) => text.includes(String(h.text_content || '').slice(0, 6)) && String(h.text_content || '').length >= 4);
-  const lcs = (a, b) => {
-    if (!a || !b) return 0;
-    let best = 0; const dp = new Array(b.length + 1).fill(0);
-    for (let i = 0; i < a.length; i++) { let prev = 0;
-      for (let j = 0; j < b.length; j++) { const t = dp[j + 1]; dp[j + 1] = a[i] === b[j] ? prev + 1 : 0; if (dp[j + 1] > best) best = dp[j + 1]; prev = t; } }
-    return best;
+  const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const hookPrefixes = [];
+  {
+    const seenHook = new Set();
+    for (const h of hooks || []) {
+      const hc = String(h.text_content || '');
+      if (hc.length >= 4) {
+        const p = hc.slice(0, 6);
+        if (!seenHook.has(p)) { seenHook.add(p); hookPrefixes.push(p); }
+      }
+    }
+  }
+  const hookRe = hookPrefixes.length ? new RegExp(hookPrefixes.map(escRe).join('|')) : null;
+  const hookSim = (text) => (hookRe ? hookRe.test(text) : false);
+  // 只判定「最长公共连续子串是否至少 need」：从相同字符的位置向后扩展，
+  // 比整张 O(n*m) DP 表快得多；need 由阈值向上取整得到（c 是整数，c >= x 等价于 c >= ceil(x)）。
+  const hasLcsAtLeast = (a, b, need) => {
+    if (!a || !b || a.length < need || b.length < need) return false;
+    const pos = new Map();
+    for (let j = 0; j < b.length; j++) {
+      const c = b.charCodeAt(j);
+      let arr = pos.get(c);
+      if (!arr) { arr = []; pos.set(c, arr); }
+      arr.push(j);
+    }
+    for (let i = 0; i < a.length; i++) {
+      const arr = pos.get(a.charCodeAt(i));
+      if (!arr) continue;
+      for (let q = 0; q < arr.length; q++) {
+        let j = arr[q], k = 1;
+        while (k < need && i + k < a.length && j + k < b.length
+          && a.charCodeAt(i + k) === b.charCodeAt(j + k)) k++;
+        if (k >= need) return true;
+      }
+    }
+    return false;
   };
   // 直播互动清理：开启时整句剪掉（用户要求：直播间、灯牌点亮、预约直播等不进粗剪）
   const INTERACT = ['灯牌', '点亮', '预约', '粉丝团', '关注主播', '点个关注', '点关注', '加关注', '关注一下', '关注一波', '扣个', '公屏', '小心心', '小礼物', '刷礼物', '礼物刷起来', '点点关注', '进直播间', '欢迎来到直播间', '欢迎新来的', '评论区扣', '打在公屏', '点赞关注'];
   // 2026-11-13 补：记忆库里"这段不要了"的弃段实测就是这类口令句
   // （"你自己觉得好的同学你就给我打出一个字"当时被挑进了成片），词表缺这批"打字/扣数字/飘屏"指令。
   INTERACT.push('给我打出', '打出一个', '打个字', '扣1', '扣 1', '打1', '飘个', '飘屏', '刷起来', '想要的扣');
+  // 2026-12-30：直播带货/推销话术单独列硬过滤——旧逻辑长句里只要出现教学词（TEACHY）就放过，
+  // 结果成片里混进「点关注、预约链接、买课后看回放」「小黄车/名额」这类内容（338 实测）。
+  const PROMO = ['小黄车', '拍下', '下单', '优惠', '名额', '学费', '定金', '客服', '私信', '买课', '买我的课', '课程链接', '预约链接', '预约直播', '预约课程', '免费的关注', '关注点上', '把关注点上', '加粉丝团', '粉丝团', '原价', '限时', '福利价', '报名', '上车', '优惠券', '券后'];
+  const isPromo = (t) => PROMO.some((k) => t.includes(k));
   // 防误杀：长教学句即使含"点亮/关注"这类词也不算互动（例：共鸣位置要点亮起来）
-  const TEACHY = (t) => t.length >= 15 && TEACH.some((k) => t.includes(k));
-  const isInteract = (t) => interactionClean && INTERACT.some((k) => t.includes(k)) && !TEACHY(t);
+  const teachRe = new RegExp(TEACH.map(escRe).join('|'));
+  const interactRe = new RegExp(INTERACT.map(escRe).join('|'));
+  const TEACHY = (t) => t.length >= 15 && teachRe.test(t);
+  const isInteract = (t) => interactionClean && interactRe.test(t) && !TEACHY(t);
   // 跨场去重：同一教学点全场只进一次成片（不只看相邻句——1 小时后重讲也算重复）
   // 重复话去除：同一教学点（表述可以不同）只保留讲得最清楚/情绪最饱满的一段，其余剪辑时跳过
   //   - 严格级（恒开）：整句复述（连续 12 字相同）直接丢
@@ -242,9 +336,26 @@ function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts 
     .replace(/^(同学们?|就比如说|比如说|比如|就是说|那么|然后|但是|而且|因为|接着|另外|好)/, '')
     .replace(/[，。！？!?,.\s\d]/g, '');
   const seen = [];
+  const seenIndex = new Map();
+  let seenSeq = 0;
+  // 4-gram 倒排索引：任何 LCS ≥ 4 的两句必然共享至少一个 4-gram（严格去重要求 ≥12，
+  // 同样成立）。先按 4-gram 取候选，避免对池子里 120 条历史逐条跑 LCS。
+  const gramsOf = (str) => {
+    const out = [];
+    if (str.length < 4) return out;
+    const used = new Set();
+    for (let i = 0; i <= str.length - 4; i++) {
+      // 4 个 UTF-16 码元压成 32 位哈希（不分配子串）；哈希碰撞只会多出候选，最终仍由精确 LCS 判定
+      const g = Math.imul((str.charCodeAt(i) << 16) | str.charCodeAt(i + 1), 16777619)
+        ^ Math.imul((str.charCodeAt(i + 2) << 16) | str.charCodeAt(i + 3), 2246822519);
+      if (!used.has(g)) { used.add(g); out.push(g); }
+    }
+    return out;
+  };
   const scored = [];
   const dropped = []; // 被剪掉的句子时间段（互动/水句/重复）——音乐空隙保留时必须排除，否则剪掉的内容又拼回来
   let interact = 0, dup = 0, junk = 0;
+  let editCutHits = 0, editKeepHits = 0; // 本次打分里审片偏好命中了几回（给"本次已应用学习"回执用）
   const emoScore = (t, sc) => (String(t).match(/[！!真的特别最]/g) || []).length + (sc >= 6 ? 1 : 0);
   for (const s of rawSegs) {
     // 剥掉喂给模型时的行首时间标签：清洗环节把逐句稿编号成 "[4019.9s] 文本"，
@@ -252,33 +363,58 @@ function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts 
     const text = String(s.text || '').replace(/^\s*\[\d+(?:\.\d+)?s?\]\s*/i, '').trim();
     if (!text) continue;
     if (isJunkSentence(text)) { junk++; dropped.push([s.start, s.end]); continue; }
-    if (isInteract(text)) { interact++; dropped.push([s.start, s.end]); continue; }
-    const teach = TEACH.filter((k) => text.includes(k)).length;
-    const emote = EMOTE.filter((k) => text.includes(k)).length;
+    if (isInteract(text) || isPromo(text)) { interact++; dropped.push([s.start, s.end]); continue; }
+    let teach = 0;
+    for (let i = 0; i < TEACH.length; i++) if (text.includes(TEACH[i])) teach++;
+    let emote = 0;
+    for (let i = 0; i < EMOTE.length; i++) if (text.includes(EMOTE[i])) emote++;
     const mem = kwHit(text);
     const isHook = hookSim(text) ? 2 : 0;
     const lenOk = text.length >= 6;
     let score = 1 + teach * 2 + (emote ? 1 : 0) + Math.round(mem.score) + isHook + (text.length >= 8 && text.length <= 80 ? 1 : 0);
     if (!lenOk && !teach && !mem.score && !isHook) { dropped.push([s.start, s.end]); continue; }
-    // 去重判定（对池子里每条已保留句）
+    if (editScorer.active) {
+      // 审片偏好只改分数、不直接删句：是否保留交给下游打包/模型判断
+      const ej = editScorer.judge(text);
+      if (ej.cutHit) editCutHits++;
+      if (ej.keepHit) editKeepHits++;
+      score += ej.delta;
+    }
+    // 去重判定（只对与当前句共享 4-gram 的历史候选按入池顺序逐一比对）
     const nt = normForDup(text);
+    const key = dedupRepeat ? nt : text;
+    const keyGrams = gramsOf(key);
     let dupIdx = -1;
-    for (let k = 0; k < seen.length; k++) {
-      const se = seen[k];
-      const c = lcs(nt, se.nt);
-      let hit = dedupRepeat
-        ? (c >= 4 && c >= Math.min(nt.length, se.nt.length) * 0.6)
-        : (lcs(text, se.raw) >= 12 && lcs(text, se.raw) >= Math.min(text.length, se.raw.length) * 0.6);
-      // 核心教学词保护：两句高度重合，但差异部分正好是核心教学词（高音 vs 低音、鼻腔 vs 头腔）
-      // → 这是两个不同的教学点，绝不能当重复去掉
-      if (hit && dedupRepeat) {
-        const CORE = ['高音', '低音', '中音', '真声', '假声', '混声', '鼻腔', '头腔', '胸腔', '口腔', '咽音', '换气', '咬字', '吐字', '气息', '共鸣', '音准', '节奏'];
-        // 找出 nt 有而 se.nt 没有的核心词（或反之）
-        const onlyA = CORE.filter((w) => nt.includes(w) && !se.nt.includes(w));
-        const onlyB = CORE.filter((w) => se.nt.includes(w) && !nt.includes(w));
-        if (onlyA.length || onlyB.length) hit = false;
+    if (keyGrams.length && seen.length) {
+      let cand = null;
+      for (const g of keyGrams) {
+        const bucket = seenIndex.get(g);
+        if (bucket === undefined) continue;
+        if (!cand) cand = new Set();
+        if (typeof bucket === 'number') cand.add(bucket);
+        else for (let bi = 0; bi < bucket.length; bi++) cand.add(bucket[bi]);
       }
-      if (hit) { dupIdx = se.idx; break; }
+      if (cand) {
+        const ids = [...cand].sort((a, b) => a - b);
+        const baseId = seenSeq - seen.length;
+        for (const id of ids) {
+          const se = seen[id - baseId];
+          const need = dedupRepeat
+            ? Math.max(4, Math.ceil(Math.min(nt.length, se.nt.length) * 0.6))
+            : Math.max(12, Math.ceil(Math.min(text.length, se.raw.length) * 0.6));
+          let hit = hasLcsAtLeast(dedupRepeat ? nt : text, dedupRepeat ? se.nt : se.raw, need);
+          // 核心教学词保护：两句高度重合，但差异部分正好是核心教学词（高音 vs 低音、鼻腔 vs 头腔）
+          // → 这是两个不同的教学点，绝不能当重复去掉
+          if (hit && dedupRepeat) {
+            const CORE = ['高音', '低音', '中音', '真声', '假声', '混声', '鼻腔', '头腔', '胸腔', '口腔', '咽音', '换气', '咬字', '吐字', '气息', '共鸣', '音准', '节奏'];
+            // 找出 nt 有而 se.nt 没有的核心词（或反之）
+            const onlyA = CORE.filter((w) => nt.includes(w) && !se.nt.includes(w));
+            const onlyB = CORE.filter((w) => se.nt.includes(w) && !nt.includes(w));
+            if (onlyA.length || onlyB.length) hit = false;
+          }
+          if (hit) { dupIdx = se.idx; break; }
+        }
+      }
     }
     if (dupIdx >= 0) {
       dup++; dropped.push([s.start, s.end]);
@@ -290,13 +426,38 @@ function memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, opts 
       continue;
     }
     scored.push({ ...s, text, score, hits: mem.hits, connector: CONNECTOR.some((k) => text.startsWith(k)) });
-    seen.push({ nt, raw: text, idx: scored.length - 1 });
-    if (seen.length > 120) seen.shift();
+    const id = seenSeq++;
+    const item = { nt, raw: text, idx: scored.length - 1, id, grams: keyGrams };
+    seen.push(item);
+    for (const g of keyGrams) {
+      const bucket = seenIndex.get(g);
+      if (bucket === undefined) seenIndex.set(g, id);
+      else if (typeof bucket === 'number') seenIndex.set(g, [bucket, id]);
+      else bucket.push(id);
+    }
+    if (seen.length > 120) {
+      const old = seen.shift();
+      for (const g of old.grams) {
+        const bucket = seenIndex.get(g);
+        if (bucket === undefined) continue;
+        if (bucket === old.id) seenIndex.delete(g);
+        else if (Array.isArray(bucket)) {
+          const at = bucket.indexOf(old.id);
+          if (at >= 0) {
+            bucket.splice(at, 1);
+            if (bucket.length === 1) seenIndex.set(g, bucket[0]);
+          }
+        }
+      }
+    }
   }
   scored.interactCount = interact;
   scored.dupCount = dup;
   scored.droppedRanges = dropped;
   scored.dedupRepeat = dedupRepeat;
+  scored.editCutHits = editCutHits;
+  scored.editKeepHits = editKeepHits;
+  scored.editPrefsApplied = editScorer.active;
   return scored;
 }
 
@@ -1040,6 +1201,128 @@ export class Orchestrator {
     return this.store._ownerOfLive(liveVideoId);
   }
 
+  // ──────────────────────────────────────────────
+  // 自动学习：事件台账 / 后台重学 / 状态查询（2027-01-01）
+  // ──────────────────────────────────────────────
+
+  /** 记一条自动学习事件（learning_events 表）。台账失败绝不反过来影响主流程。 */
+  _logLearning(ev) {
+    try { return this.store.logLearningEvent?.(ev) || 0; } catch { return 0; }
+  }
+
+  /** 本次挑选该用哪位老师的审片偏好（显式指定 > 当前激活文件夹） */
+  _editPrefsForSelection(videoName, collection) {
+    try {
+      const col = String(collection || '').trim() || this.getActiveCollection?.() || null;
+      const archive = col ? (this.store.getEditArchive?.(col) || null) : null;
+      return { collection: col, archive, prefs: editPrefsFromArchive(archive) };
+    } catch {
+      return { collection: null, archive: null, prefs: null };
+    }
+  }
+
+  /**
+   * 审片样本变动后，去抖后台重学风格手册。
+   * 去抖：审阅台每保存一次就写一批样本，连续保存几次只需要最后学一遍；
+   * 后台：/memory/edit-records 要立刻回执，本地模型一次要 20~30 秒，绝不能卡住保存。
+   */
+  _scheduleStyleLearning(collection = null, { delayMs = 2500, force = false } = {}) {
+    if (this._styleLearnTimer) clearTimeout(this._styleLearnTimer);
+    this._styleLearnPending = collection || null;
+    this._styleLearnTimer = setTimeout(() => {
+      this._styleLearnTimer = null;
+      const col = this._styleLearnPending;
+      this._runStyleLearning(col, { force, trigger: 'edit_saved' }).catch(() => {});
+    }, Math.max(0, Number(delayMs) || 0));
+    if (typeof this._styleLearnTimer.unref === 'function') this._styleLearnTimer.unref();
+  }
+
+  /** 真正跑一次风格手册重学并把结果记进学习台账（后台任务与手动重学共用） */
+  async _runStyleLearning(collection = null, { force = true, trigger = 'edit_saved' } = {}) {
+    const t0 = Date.now();
+    const before = getStyleGuide(this.store);
+    const type = trigger === 'manual' ? 'relearn_manual' : 'style_relearn';
+    try {
+      const guide = await ensureStyleGuide(this.store, this.ollama, { force });
+      if (!guide) throw new Error('本地模型没有产出风格手册');
+      const ms = Date.now() - t0;
+      const unchanged = !!(before && before.generatedAt && guide.generatedAt === before.generatedAt);
+      const summary = unchanged
+        ? `风格手册已是最新（${guide.hitCount} 条爆款 + ${guide.editSampleCount || 0} 条审片样本），无需重学`
+        : `已重新学习：${guide.hitCount} 条爆款 + ${guide.editSampleCount || 0} 条审片样本 → 手册 ${String(guide.text || '').length} 字（${guide.takeMs || ms} ms）`;
+      this._logLearning({
+        collection, type, status: unchanged ? 'skipped' : 'ok', summary,
+        detail: { hitCount: guide.hitCount, editSampleCount: guide.editSampleCount || 0, chars: String(guide.text || '').length, takeMs: guide.takeMs || ms, generatedAt: guide.generatedAt, trigger },
+      });
+      return guide;
+    } catch (e) {
+      this._logLearning({ collection, type, status: 'failed', summary: `重新学习失败（保留旧手册）：${e.message}`.slice(0, 300), detail: { trigger } });
+      throw e;
+    }
+  }
+
+  /** 自动学习状态总览：样本（去重后）/ 手册是否最新 / 待学条数 / 是否正在学 / 最近事件 */
+  _learningStatus(collection) {
+    const store = this.store;
+    const active = this.getActiveCollection?.() || null;
+    const col = String(collection || '').trim() || active || null;
+    const empty = { total: 0, unique: 0, duplicates: 0 };
+    const dupAll = store.countDuplicateReviewEdits ? store.countDuplicateReviewEdits() : empty;
+    const dupCol = col && store.countDuplicateReviewEdits ? store.countDuplicateReviewEdits(col) : null;
+    const archive = col ? (store.getEditArchive?.(col) || null) : null;
+    const guide = getStyleGuide(store) || null;
+    const fp = hitLibraryFingerprint(store);
+    const editRow = (() => { try { return store.db.prepare('SELECT COUNT(*) c, MAX(id) m, MAX(created_at) last FROM review_edits').get() || {}; } catch { return {}; } })();
+    const allSamples = Number(editRow.c) || 0;
+    const maxId = Number(editRow.m) || 0;
+    // 待学 = 手册学完之后又写进来的样本条数（手册记录了自己学到的 review_edits 最大 id）
+    let pending = 0;
+    if (guide && guide.editMaxId != null) {
+      try { pending = Number(store.db.prepare('SELECT COUNT(*) c FROM review_edits WHERE id > ?').get(guide.editMaxId)?.c) || 0; } catch { pending = 0; }
+    } else if (!guide) pending = allSamples;
+    const running = isStyleGuideLearning(store) || !!this._styleLearnTimer;
+    const events = (store.listLearningEvents?.({ collection: col || undefined, limit: 20 }) || []).map((e) => ({
+      id: e.id, collection: e.collection, type: e.type, status: e.status, summary: e.summary, createdAt: e.created_at,
+    }));
+    return {
+      ok: true,
+      collection: col,
+      active,
+      samples: {
+        total: Number(dupAll.total) || 0,
+        unique: Number(dupAll.unique) || 0,
+        duplicates: Number(dupAll.duplicates) || 0,
+        mine: dupCol ? { total: dupCol.total, unique: dupCol.unique, duplicates: dupCol.duplicates } : null,
+        pending: running ? 0 : pending,
+        lastEditAt: editRow.last || null,
+        archive: archive ? {
+          stage: archive.stage,
+          totalSamples: archive.totalSamples,
+          cuts: archive.summary?.cuts ?? 0,
+          keeps: archive.summary?.keeps ?? 0,
+          segments: archive.summary?.segments ?? 0,
+          titles: archive.summary?.titles ?? 0,
+          cutOpenings: (archive.cutOpenings || []).slice(0, 6).map((r) => ({ opening: r.opening, n: r.n })),
+          keepSamples: (archive.keepSamples || []).slice(0, 5).map((r) => ({ text: String(r.text || '').slice(0, 60), n: r.n })),
+          titleEdits: (archive.titleEdits || []).slice(0, 5).map((r) => ({ oldTitle: r.oldTitle || '', newTitle: r.newTitle || '' })),
+        } : null,
+      },
+      guide: guide ? {
+        exists: true, generatedAt: guide.generatedAt || null, hitCount: guide.hitCount || 0,
+        editSampleCount: guide.editSampleCount || 0, chars: String(guide.text || '').length,
+        takeMs: guide.takeMs || null, fingerprint: guide.fingerprint || null,
+        currentFingerprint: fp, stale: guide.fingerprint !== fp, textPreview: String(guide.text || '').slice(0, 500),
+      } : { exists: false, stale: true, currentFingerprint: fp },
+      learning: {
+        running, pending,
+        state: !guide ? (running ? 'learning' : (allSamples > 0 ? 'pending' : 'never'))
+          : running ? 'learning' : pending > 0 ? 'pending' : guide.fingerprint !== fp ? 'stale' : 'learned',
+        lastOkAt: (events.find((e) => e.status === 'ok' && (e.type === 'style_relearn' || e.type === 'relearn_manual')) || {}).createdAt || null,
+      },
+      events,
+    };
+  }
+
   /**
    * 取这场直播的逐句文本，只用于措辞体检（界面读稿走 /pipeline/transcript，不动它）。
    * 优先级与那个接口一致：asr 副产物 → 清洗正字稿缓存 → 分段摘要。
@@ -1163,6 +1446,23 @@ export class Orchestrator {
       s.status = 'accepted';
       s.hotwordId = r.id;
       autoApplied.push({ from: s.from, to: s.to, confidence: s.confidence, ruleId: r.id, updated: !!r.updated });
+    }
+    /*
+     * 2026-12-30 清理：旧版锚点被 ASR 高频错写带偏时，会产出一批
+     * 「某某→朱老师」甚至「祝老师→朱老师」的脏建议（338 实测 11 条）。
+     * 重扫时把目标不是 IP 正名、或反过来改 IP 名的同后缀建议删掉，避免残留误导。
+     */
+    if (collection) {
+      const ipSuf = ['老师', '教练', '导师'].find((x) => String(collection).endsWith(x) && String(collection).length > x.length);
+      if (ipSuf) {
+        try {
+          this.store.db.prepare(
+            "DELETE FROM hotword_suggestions WHERE video_key = ? AND ((to_word <> ? AND from_word LIKE ? AND to_word LIKE ?) OR (from_word = ? AND to_word <> ?))"
+          ).run(videoKey, collection, '%' + ipSuf, '%' + ipSuf, collection, collection);
+        } catch (e) {
+          console.warn('[HotwordSuggest] 清理旧脏建议失败:', e.message);
+        }
+      }
     }
     this.store.saveHotwordSuggestions({ videoKey, collection, rows });
     console.log(`[HotwordSuggest] ${videoKey}：读 ${read.sentences.length} 句（${read.source}）`
@@ -1775,6 +2075,55 @@ export class Orchestrator {
         // 就直接抛错。于是即便用户在界面上已经挑好片段,整条流程也会在
         // 第一步就挂掉,set-selection 根本没机会执行。
         // 用户挑的片段应当优先于模型的自动判断。
+        /*
+         * 2026-12-30：记忆重挑候选（mem-*）没有 live_segments 行，旧链路 _segmentsByIndex 解析不到
+         * 直接 400「勾选的分段 id 一个都没匹配上」——选得再好也出不了片。
+         * 这里按候选自带的时间轴/拼接段（pieces，顺序=剪辑顺序：钩子在前、教学在后）直接建工程出片。
+         */
+        const memClips = Array.isArray(req.body.clips) ? req.body.clips : null;
+        if (memClips && memClips.length && Array.isArray(segmentIds) && segmentIds.length > 0
+            && segmentIds.some((id) => !Number.isFinite(Number(id)))) {
+          const order = new Map();
+          segmentIds.forEach((id, i) => order.set(String(id), i));
+          const pickedClips = memClips
+            .filter((c) => c && order.has(String(c.id)))
+            .sort((a, b) => order.get(String(a.id)) - order.get(String(b.id)));
+          const preset = [];
+          let seq = 0;
+          for (const c of pickedClips) {
+            const ps = (Array.isArray(c.pieces) && c.pieces.length ? c.pieces : [{ startSec: c.startSec, endSec: c.endSec, text: c.text }])
+              .filter((p) => p && p.text !== '♪' && Number(p.endSec) > Number(p.startSec) + 0.2);
+            for (const p of ps) {
+              seq++;
+              preset.push({
+                id: `mem:${c.id}:${seq}`,
+                startMs: Math.round(Number(p.startSec) * 1000),
+                endMs: Math.round(Number(p.endSec) * 1000),
+                theme_name: String(c.title || '').slice(0, 40),
+                hook_quality: seq === 1 ? 0.95 : 0.7,
+                transcript_summary: String(p.text || '').slice(0, 120),
+                role: seq === 1 ? 'hook' : 'body',
+              });
+            }
+          }
+          if (!preset.length) return res.status(400).json({ error: '勾选的记忆片段没有可用时间轴' });
+          const built = await this.clipper.createProject(liveVideoId, {
+            presetSegments: preset,
+            // 2026-12-31：记忆重挑候选本身就是「钩子在前 + 教学顺接」的完整剪辑设计，
+            // 绝不能再插一段未勾选的全场开头 —— 之前透传了界面默认的 viralOpening=true，
+            // 导致成片比用户勾选的粗剪多出 15~60 秒无关片段（用户反馈「输出完全不是挑好的粗剪」）。
+            viralOpening: false,
+          });
+          const clipResult = await this.clipper.clip(built.projectId);
+          if (clipResult?.roughcutFailed) {
+            return res.status(500).json({
+              ok: false, projectId: built.projectId, clipped: false,
+              error: clipResult.error || '切片已生成但拼接粗剪失败，请重跑一次出片', ...clipResult,
+            });
+          }
+          return res.json({ ok: true, projectId: built.projectId, clipped: true, usedUserSelection: true, ...clipResult });
+        }
+
         if (Array.isArray(segmentIds) && segmentIds.length > 0) {
           const pickWarnings = [];
           const picked = this._segmentsByIndex(liveVideoId, segmentIds, cutsByIndex, pickWarnings);
@@ -2332,15 +2681,93 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
             by: e.by === 'picked' ? 'picked' : 'edited'
           });
         }
-        if (!rows.length) return res.json({ ok: true, written: 0, collection: col, note: '没有可入库的编辑' });
+        if (!rows.length) return res.json({ ok: true, written: 0, skipped: 0, collection: col, note: '没有可入库的编辑' });
         const n = this.store.addReviewEdits(rows);
-        console.log(`[EditRecords] 桌面端 +${n} 条（${col || '通用'}）`);
-        res.json({ ok: true, written: n, collection: col });
+        const skipped = Number(this.store.lastEditWriteStats?.skipped) || 0;
+        console.log(`[EditRecords] 桌面端 +${n} 条（${col || '通用'}）${skipped ? `，跳过重复 ${skipped} 条` : ''}`);
+        if (n > 0) {
+          // 有真新样本：记台账 + 去抖后台重学风格手册（不阻塞保存回执）
+          this._logLearning({
+            collection: col, type: 'edit_saved', status: 'ok',
+            summary: `收下你的审片：新增 ${n} 条学习样本${skipped ? `（跳过 ${skipped} 条重复）` : ''}，稍后自动重学并用于下次挑选`,
+            detail: { written: n, skipped, received: rows.length, liveVideoId: lv },
+          });
+          this._scheduleStyleLearning(col);
+        } else if (skipped > 0) {
+          // 整批都是重复（同一场直播反复点保存）：不再写库、不再白跑 20 多秒的模型重学
+          this._logLearning({
+            collection: col, type: 'edit_saved', status: 'skipped',
+            summary: `本次保存没有新样本（${skipped} 条与已学样本相同，已跳过），无需重学`,
+            detail: { written: 0, skipped, received: rows.length, liveVideoId: lv },
+          });
+        }
+        res.json({ ok: true, written: n, skipped, collection: col, relearning: n > 0 });
       } catch (err) {
         console.error('[EditRecords] 失败:', err.message);
         res.status(500).json({ error: err.message });
       }
     });
+
+    // ─── 自动学习状态 / 手动重学 / 清理重复样本（2027-01-01）───
+    // 桌面端"🧠 自动学习"胶囊、Hermes 看板都读这里；"它到底学没学"从此有处可查。
+    const learningStatusHandler = (req, res) => {
+      try {
+        res.json(this._learningStatus(req.query.collection));
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    };
+    this.app.get('/api/learning/status', this.requireReadAuth, learningStatusHandler);
+    this.app.get('/learning/status', this.requireReadAuth, learningStatusHandler);
+
+    const learningRelearnHandler = async (req, res) => {
+      try {
+        const col = String(req.body?.collection || req.query.collection || '').trim() || this.getActiveCollection?.() || null;
+        const guide = await this._runStyleLearning(col, { force: true, trigger: 'manual' });
+        res.json({
+          ok: true,
+          guide: { generatedAt: guide.generatedAt, hitCount: guide.hitCount, editSampleCount: guide.editSampleCount || 0, chars: String(guide.text || '').length, takeMs: guide.takeMs || null },
+          status: this._learningStatus(col),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err.message, status: this._learningStatus(req.body?.collection || req.query.collection) });
+      }
+    };
+    this.app.post('/api/learning/relearn', this.requireWriteAuth, learningRelearnHandler);
+    this.app.post('/learning/relearn', this.requireWriteAuth, learningRelearnHandler);
+
+    // 清理历史重复样本：默认只预览（dryRun），必须显式 confirm:true 才真删；
+    // 删前逐行备份到 review_edits_dedupe_backup（orig_id + kept_id + 原字段），可逆。
+    const learningCompactHandler = (req, res) => {
+      try {
+        const b = req.body || {};
+        const col = b.collection ? String(b.collection).trim() : undefined;
+        const confirm = b.confirm === true || String(b.confirm) === '1' || String(b.confirm) === 'true' || String(req.query.confirm) === '1';
+        const preview = this.store.dedupeReviewEdits({ collection: col, dryRun: true });
+        if (!confirm) {
+          return res.json({
+            ok: false, preview: true, wouldRemove: preview.removed, groups: preview.groups,
+            note: '没带 confirm，这次什么都没删。确认清理请带 confirm:true（被删行会先备份到 review_edits_dedupe_backup）。',
+            status: this._learningStatus(col),
+          });
+        }
+        const result = this.store.dedupeReviewEdits({ collection: col, dryRun: false });
+        if (result.removed > 0) {
+          this._logLearning({
+            collection: col || null, type: 'compact', status: 'ok',
+            summary: `清理重复样本：删除 ${result.removed} 条重复行（${result.groups} 组，每组保留最早一条），已备份到 ${result.backupTable}`,
+            detail: result,
+          });
+          // 行数变少 → 指纹变化：稍后自动重学一次，让手册里记的样本数与库里一致
+          this._scheduleStyleLearning(col || null);
+        }
+        res.json({ ok: true, removed: result.removed, groups: result.groups, backupTable: result.backupTable, status: this._learningStatus(col) });
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    };
+    this.app.post('/api/learning/compact', this.requireWriteAuth, learningCompactHandler);
+    this.app.post('/learning/compact', this.requireWriteAuth, learningCompactHandler);
 
     // Generate content for a clip project
     this.app.post('/pipeline/generate', this.requireWriteAuth, async (req, res) => {
@@ -2709,6 +3136,8 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
     this.app.get('/api/llm-status', this.requireReadAuth, (req, res) => {
       try {
         const names = { ollama: "Ollama 本地", deepseek: "DeepSeek API", zen: "Zen 云端", gemini: "Gemini/云端" };
+        // 本地引擎是 LocModel（OpenAI 兼容 8686）时，界面别再说"Ollama 本地"
+        if (this.ollama?.locModel) names.ollama = "LocModel 本地";
         // 2026-10-10 补字段：以前只回 provider/model/cloud 三个值，
         // 云端不可用时接口给的是 cloud:false，什么原因都不说 ——
         // 排查时只能靠猜（是缺 key、key 无效、还是没走代理）。
@@ -2734,6 +3163,8 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
           // 写死了 D:\GLB\...，全家桶挪盘后一直静默失败 ——
           // 不把来源报出来，下次还会有人怀疑"key 到底有没有保存进去"。
           engineSettingsFile: this._engineSettingsFile || null,
+          // 本地大模型思考模式（GLB「分析引擎」面板开关，engine-settings.json local.think）
+          localThink: this.config?.ollama?.enableThinking === true,
         });
       } catch (err) {
         res.status(500).json({ error: err.message });
@@ -3417,6 +3848,8 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
           short: { min: 30, max: 60, label: '短视频30-60秒' },
           mid: { min: 60, max: 180, label: '中视频1-3分钟' },
           long: { min: 180, max: 540, label: '长视频3-9分钟' },
+          // 2026-12-30：不限时长——不拿档位时长卡人，只按《历史爆款风格手册》挑内容
+          free: { free: true, min: 0, max: 1e9, label: '不限时长' },
         };
         const mode = MODES[durationMode] || null;
         // —— 记忆语料 ——
@@ -3531,16 +3964,67 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
         if ((!rawSegs || !rawSegs.length) && mode) {
           noTranscriptReason = '本次没拿到逐句稿，无法按句挑：请先在 GLB 对这条视频完成转写，或把直播拖进 Hermes 的「整场直播」页分析一次。';
         }
-        console.log(`[MemoryPick] 进入句级判定: mode=${!!mode} rawSegs=${rawSegs ? rawSegs.length : 'null'} bodyTranscript=${!!req.body?.transcript}`);
         let sentenceResult = null;
-        if (mode && rawSegs && rawSegs.length) {
+        // —— 不限时长模式（2026-12-30）：不按档位时长切，直接按《爆款风格手册》挑内容 ——
+        // 逐句稿先过同一套记忆打分/互动清理/去重，再合并成讲解块，交给本地模型按手册挑（不限总时长）。
+        if (mode?.free && rawSegs && rawSegs.length) {
+          try {
+            const keepExtra = (req.body || {}).keepExtra !== undefined ? !!(req.body || {}).keepExtra : this.getKeepExtra();
+            const dedupRepeat = (req.body || {}).dedupRepeat !== undefined ? !!(req.body || {}).dedupRepeat : true;
+            // 审片偏好（2027-01-01 接入）：这次挑选必须消费用户上次亲手删留/改标题的结果，
+            // 否则"学了"只是写进库里，挑选逻辑一点没变。
+            const editInfo = this._editPrefsForSelection(videoName, (req.body || {}).collection);
+            const segs = memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, {
+              interactionClean: (req.body || {}).interactionClean !== false, keepExtra, dedupRepeat,
+              editPrefs: editInfo.prefs,
+            });
+            let guide = getStyleGuide(this.store);
+            if (!guide || guide.fingerprint !== hitLibraryFingerprint(this.store)) {
+              guide = await ensureStyleGuide(this.store, this.ollama).catch(() => guide);
+            }
+            const editBlock = editLearningPrompt(this.store, editInfo.collection, { maxChars: 900 });
+            console.log(`[MemoryPick] 不限时长挑选：逐句 ${rawSegs.length} → 打分句 ${segs.length}，手册 ${guide ? guide.hitCount + '条/' + guide.text.length + '字' : '缺失'}，审片样本 ${editInfo.archive ? editInfo.archive.totalSamples + '条' : '无'}（避雷命中 ${segs.editCutHits || 0} 句 / 正例 ${segs.editKeepHits || 0} 句）`);
+            const pieces = await this.pickFreeByStyle(segs, {
+              videoName,
+              guideText: guide ? styleGuidePrompt(this.store, { maxChars: 1400 }) : '',
+              editBlock,
+            });
+            if (pieces.length) {
+              // 标题已由剪辑设计 LLM 按爆款示例 + 审片标题改写生成，不再走另一套通用起名覆盖它
+              for (const g of pieces) {
+                if (!String(g.title || '').trim()) g.title = ruleBasedClipTitle(g.text) || g.title;
+                if (!Array.isArray(g.reasons) || !g.reasons.length) g.reasons = [String(g.reason || '爆款剪辑设计')];
+              }
+              sentenceResult = { pieces, used: rawSegs.length };
+              // 留痕：这次挑选确实用了审片学习（状态面板/胶囊据此显示"上次挑选已应用"）
+              if (editInfo.archive && editInfo.archive.totalSamples > 0) {
+                this._logLearning({
+                  collection: editInfo.collection, type: 'edit_applied', status: 'ok',
+                  summary: `本次挑选已应用审片学习：${editInfo.archive.totalSamples} 条样本 → 打分命中避雷 ${segs.editCutHits || 0} 句 / 正例 ${segs.editKeepHits || 0} 句，${(editInfo.archive.titleEdits || []).length} 条标题改写 + 删留偏好已注入模型`,
+                  detail: { videoName: String(videoName || ''), samples: editInfo.archive.totalSamples, cutHits: segs.editCutHits || 0, keepHits: segs.editKeepHits || 0, titleEdits: (editInfo.archive.titleEdits || []).length, pieces: pieces.length, guideAt: guide?.generatedAt || null },
+                });
+              }
+              try {
+                this.store.db.prepare(
+                  'INSERT INTO memory_picks (video_name, duration_mode, seg_count, sentence_count, items) VALUES (?,?,?,?,?)'
+                ).run(String(videoName || ''), 'free', pieces.length, pieces.reduce((a, m) => a + ((m.pieces || []).length), 0), JSON.stringify(pieces));
+              } catch (e) { console.warn('[MemoryPick] 留痕失败:', e.message); }
+            }
+          } catch (e) {
+            console.warn('[MemoryPick] 不限时长挑选失败:', e.message);
+          }
+        }
+        console.log(`[MemoryPick] 进入句级判定: mode=${!!mode} rawSegs=${rawSegs ? rawSegs.length : 'null'} bodyTranscript=${!!req.body?.transcript}`);
+        if (mode && !mode.free && rawSegs && rawSegs.length) {
         let __t0 = 0;
           const keepExtra = (req.body || {}).keepExtra !== undefined ? !!(req.body || {}).keepExtra : this.getKeepExtra();
           const dedupRepeat = (req.body || {}).dedupRepeat !== undefined ? !!(req.body || {}).dedupRepeat : true;
           
           __t0 = Date.now();
           
-          const segs = memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, { interactionClean: (req.body || {}).interactionClean !== false, keepExtra, dedupRepeat });
+          // 非 free 档位同样吃审片偏好（删留样本），不让学习只对"不限时长"生效
+          const nfEditPrefs = this._editPrefsForSelection(videoName, (req.body || {}).collection).prefs;
+          const segs = memorySentenceSegments(videoName, rawSegs, mode, themeKws, hooks, { interactionClean: (req.body || {}).interactionClean !== false, keepExtra, dedupRepeat, editPrefs: nfEditPrefs });
           
           console.log('[PICK-T] score-pass', Date.now() - __t0, 'ms for', rawSegs.length, 'segs');
           
@@ -3567,7 +4051,7 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
                 // LLM 判 keep=false 的句子 = 重复话去除剪掉的内容，其时间段必须从音乐空隙保留中排除
                 const llmDropped = allCleaned.filter((s) => !s.keep).map((s) => [s.start, s.end]);
                 const deepSegs = allCleaned.filter((s) => s.keep);
-                const deepScored = memorySentenceSegments(videoName, deepSegs, mode, themeKws, hooks, { interactionClean: (req.body || {}).interactionClean !== false, keepExtra, dedupRepeat });
+                const deepScored = memorySentenceSegments(videoName, deepSegs, mode, themeKws, hooks, { interactionClean: (req.body || {}).interactionClean !== false, keepExtra, dedupRepeat, editPrefs: nfEditPrefs });
                 const deepPick = packSentencePieces(deepScored, mode, { keepExtra, droppedRanges: llmDropped.concat(deepScored.droppedRanges || []) });
                 if (deepPick.length) pieces = deepPick;
               } catch { /* 缓存坏就保持规则版 */ }
@@ -3718,7 +4202,7 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
             reasons.push('贴近已通过的精选方向');
           }
           const dur = (Number(c.endSec) || 0) - (Number(c.startSec) || 0);
-          if (mode) {
+          if (mode && !mode.free) {
             // 档位时长：切合+8，沾边+3，不合-8，离谱-15
             if (dur > 0) {
               if (dur >= mode.min && dur <= mode.max) {
@@ -3752,7 +4236,7 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
               c._valScore = Math.round(val * 10) / 10;
               if (val >= 6) reasons.push(`深度价值${c._valScore}《${String(simTheme || g.theme_name || '').slice(0, 12)}》`);
             }
-          } else if (dur > 0) {
+          } else if (!mode?.free && dur > 0) {
             if (Math.abs(dur - idealDur) <= 15) {
               delta += 5;
               reasons.push('时长贴近爆款');
@@ -3775,23 +4259,32 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
         let modeSegments = [];
         if (mode && sentenceResult) {
           modeSegments = sentenceResult.pieces; // 记忆挑句：句级拼接收官，桌面端按 pieces 出片
-        } else if (mode) {
+        } else if (mode && !mode.free) {
           modeSegments = composeModeSegments(candidates, reranked, mode, segByTime);
         }
         let summary = `记忆干涉完成：${reranked.length}条候选中，${up}条因命中爆款记忆上调，${down}条因撞打回下调；首位《${String((candidates.find((c) => c.id === reranked[0]?.id) || {}).title || '').slice(0, 20)}》。`;
         if (mode) {
           if (noTranscriptReason) summary += noTranscriptReason;
-          const fit = reranked.filter((r) => {
-            const c = candidates[r.idx];
-            const d = (Number(c.endSec) || 0) - (Number(c.startSec) || 0);
-            return d >= mode.min && d <= mode.max;
-          }).length;
-          const deep = candidates.filter((c) => (c._valScore || 0) >= 6).length;
-          summary += `${mode.label}模式：${fit}条时长切合，${deep}条深度价值达标。`;
-          if (modeSegments.length) {
-            summary += `已按${mode.label}取出${modeSegments.length}条（每条约档位时长，列表已替换）。`;
-          } else if (!noTranscriptReason) {
-            summary += `凑不出${mode.label}的单条，保留重排列表。`;
+          if (mode.free) {
+            if (modeSegments.length) {
+              const totalSec = Math.round(modeSegments.reduce((a, m) => a + ((Number(m.endSec) || 0) - (Number(m.startSec) || 0)), 0));
+              summary += `不限时长模式：按爆款风格手册挑出${modeSegments.length}段，合计约${totalSec}秒（不设时长上限，列表已替换）。`;
+            } else if (!noTranscriptReason) {
+              summary += '不限时长模式：没挑出符合爆款风格的片段，保留重排列表。';
+            }
+          } else {
+            const fit = reranked.filter((r) => {
+              const c = candidates[r.idx];
+              const d = (Number(c.endSec) || 0) - (Number(c.startSec) || 0);
+              return d >= mode.min && d <= mode.max;
+            }).length;
+            const deep = candidates.filter((c) => (c._valScore || 0) >= 6).length;
+            summary += `${mode.label}模式：${fit}条时长切合，${deep}条深度价值达标。`;
+            if (modeSegments.length) {
+              summary += `已按${mode.label}取出${modeSegments.length}条（每条约档位时长，列表已替换）。`;
+            } else if (!noTranscriptReason) {
+              summary += `凑不出${mode.label}的单条，保留重排列表。`;
+            }
           }
         }
         res.json({
@@ -3805,6 +4298,29 @@ this.app.delete('/memory/hotwords/:id', this.requireWriteAuth, (req, res) => {
         res.status(500).json({ error: err.message });
       }
     });
+    // ─── 爆款风格手册（2026-12-30）───
+    // GET 读当前手册（含是否过期）；POST learn 强制重学（通读全部历史爆款，约 30s~2min）
+    this.app.get('/memory/style-guide', this.requireReadAuth, (req, res) => {
+      try {
+        const guide = getStyleGuide(this.store);
+        res.json({
+          ok: true,
+          guide: guide || null,
+          fresh: !!guide && guide.fingerprint === hitLibraryFingerprint(this.store),
+        });
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+    this.app.post('/memory/style-guide/learn', this.requireWriteAuth, async (req, res) => {
+      try {
+        const guide = await learnStyleGuide(this.store, this.ollama, { force: req.body?.force !== false });
+        res.json({ ok: true, guide });
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+
     // ─── 爆款预测：参照记忆库给每条历史素材估播放/点赞/评论/转发 ───
     // 分析完成自动调（HitAnalyzer hooks），存量缺预测的调度器每轮补一个，记忆页按钮可手动重算
     this.app.post('/hits/:id/predict', this.requireWriteAuth, async (req, res) => {
@@ -4879,12 +5395,14 @@ favorites: perf.favorites ?? null
       let sampleTitles = [];
       let hookSamples = [];
       let lessons = [];
+      let titleEditSamples = [];
+      let active = null;
       // 风格约束从记忆里量出来，不拍脑袋写死。
       // 这位老师已学爆款标题中位 19 字（14~28），而老提示词要求"12字内"，
       // 两个要求互相矛盾，模型只能顾头不顾尾，起出来的东西既不像记忆也不像标题。
       let lo = 10, hi = 16;
       try {
-        const active = this.getActiveCollection();
+        active = this.getActiveCollection();
         sampleTitles = this.store.db.prepare(
           "SELECT title FROM hit_videos WHERE analysis_status = 'completed' AND title IS NOT NULL AND title <> ''" +
           (active ? " AND collection = ?" : "") +
@@ -4915,6 +5433,13 @@ favorites: perf.favorites ?? null
           .slice(-5)
           .map((l) => String(l?.text || '').replace(/\s+/g, ' ').slice(0, 70))
           .filter(Boolean);
+        // 审片里用户亲手改过的标题（AI 原题 → 改写后）：起名最直接的正向示范（2027-01-01 接入）
+        try {
+          const arc = this.store.getEditArchive?.(active);
+          titleEditSamples = (arc?.titleEdits || []).slice(0, 8)
+            .map((t) => ({ oldTitle: String(t.oldTitle || '').slice(0, 30), newTitle: String(t.newTitle || '').slice(0, 30) }))
+            .filter((t) => t.newTitle);
+        } catch { /* 没有档案就空着 */ }
       } catch { /* 样例拿不到就空着，仅按内容起名 */ }
       const items = groups.map((g, i) => ({
         id: i,
@@ -4923,7 +5448,8 @@ favorites: perf.favorites ?? null
       }));
       // 风格指纹进缓存键：老板新学了几条爆款/新提了审片要求，旧缓存就该失效重起
       const cacheKey = String(videoName || '') + '|' + groups.map((g) => g.startSec).join(',') + '|' + items.map((o) => o.text.length).join(',')
-        + '|s' + sampleTitles.length + hookSamples.length + lessons.length + lo + hi;
+        + '|s' + sampleTitles.length + hookSamples.length + lessons.length + lo + hi
+        + '|t' + titleEditSamples.length + titleEditSamples.reduce((n, t) => n + t.newTitle.length, 0);
       this._memTitleCache = this._memTitleCache || new Map();
       const hit = this._memTitleCache.get(cacheKey);
       if (hit) return groups.map((g, i) => (hit[i] ? { ...groups[i], title: hit[i] } : groups[i]));
@@ -4933,9 +5459,16 @@ favorites: perf.favorites ?? null
         + '不要写成"XX教学：XX与XX"这种课程目录式说明文；'
         + '不许照抄切片原文开头；不许用"同学们好/欢迎/来大家"这类直播间起手；不带句号书名号emoji；'
         + '八条之间必须互不相同；要能看出这段具体在讲什么（唱法/歌曲/问题）。';
+      // 单测会把本方法整段抽出来用 new Function 执行（只注入 ruleBasedClipTitle/store），
+      // 模块级 helper 在那种上下文里不存在，用 typeof 保护避免整段被 catch 吞成兜底标题。
+      const styleBlock = typeof styleGuidePrompt === 'function' ? styleGuidePrompt(this.store, { maxChars: 900 }) : '';
+      const exemplarBlock = typeof styleExemplarsPrompt === 'function' ? styleExemplarsPrompt(this.store, { collection: active || '' }) : '';
       const out = await this.ollama.generate(sys,
         [
+          styleBlock,
+          exemplarBlock,
           sampleTitles.length ? '【这位老师已学爆款的标题（长度照它，句式别照抄成说明文）】\n' + sampleTitles.map((t, i) => (i + 1) + '. ' + t).join('\n') : '',
+          titleEditSamples.length ? '【你亲手改过的标题（AI 原题 → 你改成；学你改后的句式/口吻/长度，不要写回原题那种啰嗦说法）】\n' + titleEditSamples.map((t, i) => (i + 1) + '. ' + (t.oldTitle || '(AI未命名)') + ' → ' + t.newTitle).join('\n') : '',
           hookSamples.length ? '【这位老师爆款视频的开场钩子（学它的语气和钩子类型，不要抄字）】\n' + hookSamples.map((t, i) => (i + 1) + '. ' + t).join('\n') : '',
           lessons.length ? '【老板审片时提过的要求，必须遵守】\n' + lessons.map((t) => '- ' + t).join('\n') : '',
           '切片内容（id | 主题 | 原文）：\n' + items.map((o) => `${o.id} | ${o.theme || '未分类'} | ${o.text}`).join('\n'),
@@ -4974,6 +5507,267 @@ favorites: perf.favorites ?? null
       console.warn('[MemoryPick] LLM起名失败，用规则起名兜底:', err.message);
       return groups.map((g, i) => ({ ...g, title: fallbackTitles[i] || g.title }));
     }
+  }
+
+  /**
+   * 爆款剪辑设计（不限时长，2026-12-30 重做）：
+   *   1) 清洗后的逐句 → 合并成讲解块（相邻句间隙≤5s 或连接词开头），超长块按 150s 再切开；
+   *   2) 从全部句子里挑出「像爆款开场」的钩子候选（痛点/提问/承诺/反常识，且不是半句/连接词起头）；
+   *   3) 把《历史爆款风格手册》+ 真实标题/钩子/保留原话示例 + 钩子候选 + 讲解块交给本地模型，
+   *      让它出 1~2 条完整「成片剪辑方案」：优秀开头放最前 → 接同主题、顺承展开的教学块（原理→示范→纠错→要点）；
+   *   4) 按方案拼成候选：pieces = [钩子句, 教学块(去掉与钩子重叠的句子)...]，不设总时长上限。
+   * 模型不可用/解析失败时退回规则：最佳钩子句 + 它所在的讲解块。
+   */
+  async pickFreeByStyle(segs, { videoName = '', guideText = '', editBlock = '' } = {}) {
+    const ordered = [...(segs || [])].sort((a, b) => a.start - b.start).filter((s) => s && s.end > s.start && String(s.text || '').trim());
+    if (!ordered.length) return [];
+
+    // 1) 合并成块（同 packSentencePieces），再把 >150s 的长块按句切开，给模型更细的选择粒度
+    const BLOCK_GAP = 5000;
+    const rawBlocks = [];
+    let cur = null;
+    for (const s of ordered) {
+      const item = { start: s.start, end: s.end, text: String(s.text).trim(), score: Number(s.score) || 0, hits: s.hits || [] };
+      if (!cur) { cur = { start: item.start, end: item.end, score: item.score, n: 1, sents: [item], hits: [...item.hits] }; continue; }
+      const gap = item.start - cur.end;
+      if (gap <= BLOCK_GAP || s.connector) {
+        cur.end = item.end; cur.score += item.score; cur.n++; cur.sents.push(item);
+        for (const h of item.hits) if (!cur.hits.includes(h)) cur.hits.push(h);
+      } else {
+        rawBlocks.push(cur);
+        cur = { start: item.start, end: item.end, score: item.score, n: 1, sents: [item], hits: [...item.hits] };
+      }
+    }
+    if (cur) rawBlocks.push(cur);
+    const splitBlocks = (b, maxMs = 150000) => {
+      if (b.end - b.start <= maxMs || b.sents.length <= 1) return [b];
+      const out = [];
+      let acc = { start: b.sents[0].start, end: b.sents[0].end, score: 0, n: 0, sents: [], hits: [...b.hits] };
+      for (const it of b.sents) {
+        if (acc.n > 0 && it.end - acc.start > maxMs) { out.push(acc); acc = { start: it.start, end: it.end, score: 0, n: 0, sents: [], hits: [...b.hits] }; }
+        if (acc.n === 0) acc.start = it.start;
+        acc.end = it.end; acc.n++; acc.score += it.score; acc.sents.push(it);
+      }
+      if (acc.n) out.push(acc);
+      return out;
+    };
+    const blocks = rawBlocks.flatMap((b) => splitBlocks(b));
+    const blockText = (b) => b.sents.map((x) => x.text).join(' ').replace(/\s+/g, ' ').trim();
+    const blockCands = blocks.map((b) => {
+      const dur = Math.max(1, (b.end - b.start) / 1000);
+      return { b, dur, text: blockText(b), weight: (b.score / Math.max(1, b.n)) * Math.min(dur, 30) };
+    }).filter((x) => x.dur >= 4 && x.text.length >= 6 && !/(?:[呜哇嗯呃]|啊){3,}/.test(x.text));
+    if (!blockCands.length) return [];
+
+    // 2) 钩子候选：完整句、非运营、非连接词/半句起头；
+    //    评分以「钩子句式」为主（提问/痛点/承诺/反常识/祈使），主题词只做小幅加分——
+    //    否则一句满是"高音/低音/共鸣"的普通讲解句会被误当成最佳开场。
+    const BAD_START = /^(然后|所以|但是|而且|因为|接着|另外|就是说|接下来|那么|嗯|啊|呃|好吧|好了|还有就是|这个|那个|行|对[，,]|来[，,])/;
+    // 半句起头（ASR 断句）直接排除：以虚词/单字颗粒开头的不可能是完整开场句（如「的低音不同…」「了...」）
+    const PARTICLE_START = /^[的了着地得就而才也都还又再和跟与把被让给在中对是有没很太更最只光连从向往到于为以及并或但却可吗呢吧哦嗯呀哎唉喂呃里外这那个些上下的]/;
+    const STRONG_HOOK = /[?？]|有没有|是不是|为什么|怎么|如何|千万|记住|不要|别|只要|只需|如果|其实|很多同学|很多朋友|告诉你|我问你|想不想|学不会|唱不上|上不去|下不来|一招|秒懂|注意|重点|才会|才算|才算真正|才是/;
+    const TOPIC_WORD = /高音|低音|中音|破音|跑调|挤卡|喉咙|嗓子|气息|发声|咬字|共鸣|大白嗓|不会唱|唱不好|难听|难唱|跑音|音准|声音|腔体|声带|唱歌/g;
+    const strongHooks = [];
+    const topicHooks = [];
+    // 直播互动/运营/练声口令类句子永远不能当开场钩子
+    const HOOK_BAD = /直播间|灯牌|公屏|打个字|打出来|打一|打二|打三|打四|扣个|分享给你|点关注|关注|预约|分享我们|点赞|礼物|飘屏|小心心/;
+    const FILLER_RE = /同学们|老师们|朋友们|哥哥姐姐们?|同学们好|好不好|对不对|是不是啊|是不是|啊|呀|呢|吧|嗯|哎|唉|喂|来|听一下|看一下|打一|打二/g;
+    for (const s of ordered) {
+      const t = String(s.text).trim();
+      if (t.length < 10 || t.length > 64) continue;
+      if (BAD_START.test(t) || PARTICLE_START.test(t)) continue;
+      if (/^[，,、。.！!？?]/.test(t)) continue;
+      if (HOOK_BAD.test(t)) continue;
+      // 口水话太多（同学们/啊/来/好不好 等占掉一半以上）的不是好开场
+      const cleanT = t.replace(FILLER_RE, '').replace(/[\s，,。.！!？?、]/g, '');
+      const ratio = cleanT.length / Math.max(1, t.length);
+      if (cleanT.length < 12 || ratio < 0.58) continue;
+      const sm = t.match(new RegExp(STRONG_HOOK.source, 'g')) || [];
+      const tm = t.match(TOPIC_WORD) || [];
+      const q = /[?？]/.test(t) ? 1.5 : 0;
+      if (!sm.length && tm.length < 2) continue;
+      // 钩子句式出现在前 18 字以内更抓人；主题词只轻加分；口水比例惩罚
+      const early = sm.some((x) => t.indexOf(x) >= 0 && t.indexOf(x) <= 18) ? 1 : 0;
+      const hs = Number((Math.min(3, sm.length) * 2 + q + early + Math.min(1.0, tm.length * 0.25)
+        + (s.hits?.length ? 0.6 : 0) + Math.min(0.8, (Number(s.score) || 0) * 0.04)
+        + Math.max(0, ratio - 0.58) * 3).toFixed(2));
+      const rec = { start: s.start, end: s.end, text: t, hs, strong: sm.length };
+      if (sm.length) strongHooks.push(rec); else topicHooks.push(rec);
+    }
+    const hookSeen = new Set();
+    const pushHooks = (src, pool, limit) => {
+      for (const h of src.sort((a, b) => b.hs - a.hs)) {
+        if (pool.length >= limit) break;
+        const key = h.text.slice(0, 8);
+        if (hookSeen.has(key)) continue;
+        // 相邻的 ASR 断句（同一句话被切成两半）只能算一个钩子
+        if (pool.some((p) => Math.abs(p.start - h.end) < 1500 || Math.abs(h.start - p.end) < 1500)) continue;
+        hookSeen.add(key);
+        pool.push(h);
+      }
+    };
+    const hookPool = [];
+    pushHooks(strongHooks, hookPool, 12);
+    // 钩子句式句不够时，才用主题+疑问的句子补位
+    if (hookPool.length < 4) pushHooks(topicHooks, hookPool, 12);
+    hookPool.sort((a, b) => a.start - b.start);
+    console.log(`[MemoryPick] 钩子池：强钩子 ${strongHooks.length} 句 → 入选 ${hookPool.length} 句`);
+    if (hookPool.length) console.log('[MemoryPick] 钩子池明细: ' + hookPool.map((h, i) => `H${i + 1}(${h.hs})=${h.text.slice(0, 26)}`).join(' ｜ '));
+
+    // 3) 交给本地模型按手册做剪辑设计
+    const topBlocks = [...blockCands].sort((a, b) => b.weight - a.weight).slice(0, 26);
+    const sys = '你是短视频爆款剪辑总编。下面给你【历史爆款风格手册】【真实爆款示例】【本场钩子候选】【本场讲解块候选】。\n'
+      + '请按历史爆款的选材与结构，设计成片剪辑方案：\n'
+      + '1) 每条方案必须从「钩子候选」里选 1 句做开场（开场 3~10 秒就要抓人：痛点/提问/反常识/结果承诺，且意思完整）；\n'
+      + '2) 钩子后接 2~4 个「讲解块」，必须和钩子是同一个教学点、顺承展开（先原理/原因→再方法/示范→再纠错/要点），按时间先后排列；只能选钩子之后、时间上紧接着的讲解内容（同一段连续讲解，不要跳到很远的另一段），不要跨主题拼盘，不要广告/寒暄/谢谢话术；\n'
+      + '3) 不限制总时长，但一条只讲透一个点，宁精不滥；\n'
+      + '4) 每条方案起一个爆款标题：学【真实爆款标题】的句式和口吻（口语、直击痛点、反常识/数字/提问/指令，用「你/我」），有【你亲手改过的标题】时优先学用户改后的写法（长度、句式、口吻都照它），不要写「如何让你的X从Y发出，告别Z」这类模板说明文，不要书名号，12~26 字；\n'
+      + '5) 如果附了【从你的审片里学到的偏好】：用户删掉过的开头/句子绝不能选进方案（钩子和讲解块都不行），优先选和"你明确保留过的句子"同风格的内容。\n'
+      + '输出 1~2 条方案，只输出 JSON：{"plans":[{"title":"标题","hook_id":H数字,"block_ids":[B数字,...],"pitch":"≤28字为什么这是爆款"}]}';
+    const userParts = [
+      guideText || '（暂无风格手册：按 强痛点钩子开场、同一教学点层层递进、密集实操示范、避开寒暄与广告 设计）',
+      // 审片学习：用户亲手删留的句子 + 亲手改过的标题（AI 原题→改后），模型必须照这个口味挑和起名
+      editBlock || '',
+      styleExemplarsPrompt(this.store, { collection: this.getActiveCollection?.() || '' }),
+      '钩子候选（H编号 | 起-止秒）：\n' + hookPool.map((h, k) => `H${k + 1} | ${Math.round(h.start / 1000)}-${Math.round(h.end / 1000)}s | ${h.text}`).join('\n'),
+      '讲解块候选（B编号 | 起-止秒 | 时长 | 命中主题 | 内容摘录）：\n' + topBlocks.map((b, k) => `B${k + 1} | ${Math.round(b.b.start / 1000)}-${Math.round(b.b.end / 1000)}s | ${Math.round(b.dur)}s | ${(b.b.hits || []).slice(0, 2).join('、') || '-'} | ${b.text.slice(0, 88)}`).join('\n'),
+      '按手册和示例设计剪辑方案，只输出 JSON。',
+    ].filter(Boolean);
+    let plans = null;
+    const __prompt = userParts.join('\n\n');
+    const __t0 = Date.now();
+    try {
+      const r = await this.ollama.generate(sys, __prompt, {
+        parseJson: true, think: false, temperature: 0.35, maxTokens: 1800, timeout: 300000,
+      });
+      if (r && typeof r === 'object' && Array.isArray(r.plans)) plans = r.plans;
+      else if (Array.isArray(r)) plans = r;
+      console.log(`[MemoryPick] 剪辑设计调用 ${Date.now() - __t0}ms，prompt ${__prompt.length}字 → ${plans ? 'plans ' + plans.length : '解析失败'}`);
+      if (plans) console.log('[MemoryPick] 剪辑设计原始输出:', JSON.stringify(plans).slice(0, 700));
+      if (!plans) console.warn('[MemoryPick] 剪辑设计输出异常:', typeof r === 'string' ? r.slice(0, 400) : JSON.stringify(r).slice(0, 400));
+    } catch (e) {
+      console.warn('[MemoryPick] 剪辑设计 LLM 失败，退回规则:', e.message);
+    }
+
+    const pieceText = (list) => list.map((x) => x.text).join(' ').replace(/\s+/g, ' ').trim();
+    const mk = (hook, bodyBlocks, titleRaw, pitch) => {
+      const pieces = [{ startSec: +(hook.start / 1000).toFixed(2), endSec: +(hook.end / 1000).toFixed(2), text: hook.text.slice(0, 160), role: 'hook' }];
+      const overlap = (s2, e2) => s2 * 1000 < hook.end - 200 && e2 * 1000 > hook.start + 200;
+      for (const blk of bodyBlocks) {
+        // 钩子排在最前面，后面要接「紧接着的教学内容」：优先取块内钩子之后的句子；
+        // 块里钩子之后没内容了，才退回整块（非重叠部分）当补充。
+        const after = blk.b.sents.filter((it) => it.start >= hook.end - 200 && !overlap(it.start, it.end));
+        const rest = after.length ? after : blk.b.sents.filter((it) => !overlap(it.start, it.end));
+        const restDur = rest.length ? (rest[rest.length - 1].end - rest[0].start) / 1000 : 0;
+        if (!rest.length || restDur < 3) continue;
+        pieces.push({
+          startSec: +(rest[0].start / 1000).toFixed(2),
+          endSec: +(rest[rest.length - 1].end / 1000).toFixed(2),
+          text: pieceText(rest).slice(0, 200),
+          role: pieces.length === 1 ? 'body' : 'body',
+        });
+      }
+      const totalSec = Math.round(pieces.reduce((a, x) => a + (x.endSec - x.startSec), 0));
+      const hTitle = ruleBasedClipTitle(hook.text) || '记忆精选';
+      let title = String(titleRaw || '').replace(/[\r\n"「」《》]/g, '').trim();
+      if (title.length < 6 || title.length > 34) title = hTitle;
+      const hitThemes = [];
+      for (const blk of bodyBlocks) for (const h of blk.b.hits || []) if (!hitThemes.includes(h)) hitThemes.push(h);
+      const allText = [hook.text, ...pieces.slice(1).map((p) => p.text)].join(' ').replace(/\s+/g, ' ').trim();
+      return {
+        id: '',
+        startSec: pieces[0].startSec,
+        endSec: pieces[pieces.length - 1].endSec,
+        pieces,
+        text: allText.slice(0, 220),
+        title,
+        hook: hook.text.slice(0, 60),
+        score: 99,
+        reason: `剪辑设计：钩子「${hook.text.slice(0, 18)}…」开场 → 接${pieces.length - 1}段教学（约${totalSec}s）`
+          + (pitch ? `｜${String(pitch).slice(0, 40)}` : ''),
+        hitThemes: hitThemes.slice(0, 5),
+      };
+    };
+
+    // 模型常把编号写成 "H1"/"B3"（字符串带前缀），解析时把数字抠出来，别整条方案作废
+    const refNo = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.trunc(v);
+      const m = String(v ?? '').match(/\d+/);
+      return m ? parseInt(m[0], 10) : NaN;
+    };
+    // 剪辑连贯性约束：正文块必须落在钩子之后 5 分钟内（同一段连续讲解），太远的另一段不要拼进来
+    const WIN_AFTER_MS = 5 * 60 * 1000;
+    const inWindow = (blk, hook) => blk && blk.b.end > hook.end + 800 && blk.b.start <= hook.end + WIN_AFTER_MS;
+    const autoBlocks = (hook, used, want = 3) => blockCands
+      .filter((b) => inWindow(b, hook) && !used.has(b.b.start + ':' + b.b.end) && b.b.start >= hook.start - 500)
+      .sort((a, b) => (a.b.start - b.b.start))
+      .slice(0, want);
+    // 钩子后的正文如果太短（模型挑的块刚好在钩子后收尾），顺时间把紧接着的块补上，保证"接上对应内容和教学"
+    const fillContinuation = (hook, picked, used) => {
+      const out = [...picked];
+      const afterDur = () => out.reduce((a, blk) => {
+        const rest = blk.b.sents.filter((it) => it.start >= hook.end - 200);
+        return a + (rest.length ? (rest[rest.length - 1].end - rest[0].start) / 1000 : 0);
+      }, 0);
+      let guard = 0;
+      while (afterDur() < 45 && guard++ < 4) {
+        const lastEnd = out.length ? out[out.length - 1].b.end : hook.end;
+        const nexts = blockCands
+          .filter((b) => inWindow(b, hook) && b.b.start >= lastEnd - 1000 && !used.has(b.b.start + ':' + b.b.end)
+            && !out.some((x) => x.b.start === b.b.start && x.b.end === b.b.end))
+          .sort((a, b) => a.b.start - b.b.start);
+        if (!nexts.length) break;
+        out.push(nexts[0]);
+      }
+      return out;
+    };
+    const out = [];
+    const usedHook = [];
+    const usedBlockKeys = new Set();
+    if (plans && plans.length) {
+      for (const plan of plans.slice(0, 2)) {
+        const hi = refNo(plan?.hook_id ?? plan?.hook ?? plan?.hookId);
+        const hook = Number.isInteger(hi) && hi >= 1 && hi <= hookPool.length ? hookPool[hi - 1] : null;
+        if (!hook) continue;
+        // 第二条方案不能再用紧挨着第一条的钩子（同一句话的不同断句）
+        if (usedHook.some((u) => Math.abs(u.start - hook.start) < 30000 || Math.abs(u.end - hook.end) < 30000)) continue;
+        const ids = Array.isArray(plan?.block_ids) ? plan.block_ids : (Array.isArray(plan?.blocks) ? plan.blocks : []);
+        const seen = new Set();
+        const blocksPicked = [];
+        for (const raw of ids) {
+          const bi = refNo(raw);
+          if (!Number.isInteger(bi) || bi < 1 || bi > topBlocks.length || seen.has(bi)) continue;
+          seen.add(bi);
+          const blk = topBlocks[bi - 1];
+          if (!inWindow(blk, hook)) continue;                       // 跨远段拼凑：丢
+          const k = blk.b.start + ':' + blk.b.end;
+          if (usedBlockKeys.has(k)) continue;                      // 两条方案不重复用同一块
+          blocksPicked.push(blk);
+        }
+        blocksPicked.sort((a, b) => a.b.start - b.b.start);
+        if (!blocksPicked.length) blocksPicked.push(...autoBlocks(hook, usedBlockKeys, 2));
+        const filled = fillContinuation(hook, blocksPicked, usedBlockKeys);
+        const cand = mk(hook, filled, plan?.title, plan?.pitch);
+        if (cand.pieces.length >= 2) {
+          out.push(cand);
+          usedHook.push(hook);
+          for (const blk of filled) usedBlockKeys.add(blk.b.start + ':' + blk.b.end);
+        }
+      }
+    }
+    if (!out.length) {
+      // 规则兜底：最佳钩子句 + 它所在的讲解块（去掉重叠句后的后续内容）
+      const bestHook = ([...hookPool].sort((a, b) => b.hs - a.hs)[0]) || null;
+      if (bestHook) {
+        const own = blockCands.find((b) => b.b.start <= bestHook.start + 500 && b.b.end >= bestHook.end - 500);
+        const picks = own ? [own] : autoBlocks(bestHook, new Set(), 2);
+        const cand = mk(bestHook, fillContinuation(bestHook, picks, new Set()), '', '规则兜底：最佳钩子+对应讲解块');
+        if (cand.pieces.length >= 1) out.push(cand);
+      }
+    }
+    out.forEach((c, i) => { c.id = 'mem-' + (i + 1); });
+    console.log(`[MemoryPick] 爆款剪辑设计：钩子候选 ${hookPool.length}，讲解块 ${blockCands.length}，方案 ${out.length} 条` + (out.length ? '：' + out.map((c) => `《${c.title}》${Math.round(c.pieces.reduce((a, p) => a + (p.endSec - p.startSec), 0))}s`).join(' / ') : ''));
+    return out;
   }
 
   getActiveCollection() {
@@ -5203,6 +5997,14 @@ const pred = this.store.upsertHitPrediction(hit.id, {
       console.log('[Orchestrator] Ready. Process videos in GLB - Hermes will learn automatically.');
     });
 
+    // 2026-12-30：启动 20s 后后台检查《爆款风格手册》是否过期（只有过期才调模型，避免抢第一次选段的 GPU）
+    {
+      const t = setTimeout(() => {
+        ensureStyleGuide(this.store, this.ollama).catch((e) => console.warn('[StyleGuide] 启动后台学习失败:', e?.message || e));
+      }, 20000);
+      if (t.unref) t.unref();
+    }
+
     // 大文件上传需要放宽超时，但不再无限制：30 分钟 + 65s 头超时，防止慢连接占满事件循环
     this.server.requestTimeout = 30 * 60 * 1000;
     this.server.headersTimeout = 65000;
@@ -5387,6 +6189,7 @@ body.embed{overflow-y:auto}body.embed main{max-width:none;padding:12px 14px 18px
 <span class="pill" id="p-sherpa">语音 …</span>
 <span class="pill" id="p-sched">调度 …</span>
 <span class="pill" id="p-mode">模式 …</span>
+<span class="pill" id="p-learn">🧠 自动学习 …</span>
 <span style="flex:1"></span>
 <button class="btn ghost small" onclick="scan()">🔄 扫一遍</button>
 <button class="btn ghost small" onclick="loadAll()">↻ 刷新</button>
@@ -5408,6 +6211,16 @@ body.embed{overflow-y:auto}body.embed main{max-width:none;padding:12px 14px 18px
 <span class="pill ok" id="llm-status">AI 大脑：加载中…</span>
 <span style="font-size:12px;color:var(--mut)">改配置请编辑 Hermes/config/default.json 的 llm.provider 与 deepseek 节点，保存后重启 Hermes 生效</span>
 </div></div>
+<div class="card" id="learn-card"><h2>🧠 自动学习 <small>审片删留/改标题 → 自动重学风格手册 → 下次挑选打分与起名直接使用；学没学一目了然</small></h2>
+<div class="row" style="align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px">
+<span class="pill" id="learn-state">自动学习：加载中…</span>
+<button class="btn ghost small" onclick="learnRelearn()">立即重新学习</button>
+<button class="btn ghost small" onclick="learnCompact(false)">检查重复样本</button>
+<button class="btn ghost small" onclick="learnCompact(true)" id="btn-learn-compact" style="display:none">清理重复样本</button>
+</div>
+<div id="learn-detail" style="font-size:12px;color:var(--mut);line-height:1.7">…</div>
+<div id="learn-events" style="font-size:12px;color:var(--mut);line-height:1.7;margin-top:6px"></div>
+</div>
 <div class="card"><h2>文件夹 <small>一个 IP / 老师一个文件夹，选中哪个，剪直播素材就用哪套爆款记忆</small></h2>
 <div class="row">
 <select id="col-pick" class="ctl" onchange="pickCollection(this.value)" style="min-width:200px"></select>
@@ -5875,7 +6688,38 @@ async function loadOutputs(){try{loadSentenceCuts();loadMemoryPicks();loadKeepEx
   return '<div class=card><div style="color:#7cc4ff;font-size:13px;margin-bottom:6px">'+esc(v.project_name||('项目#'+v.clip_project_id))+'</div><video controls preload="metadata" src="'+url+'"></video><div style="margin-top:8px;font-size:12px;color:#8f95a3;word-break:break-all">'+esc(v.file_path)+'</div><div class=row style="margin-top:8px"><a class=btn small style="text-decoration:none" href="'+url+'" download>⬇️ 下载成片</a></div></div>'}).join(''):(covs.length?'':'<p style="color:#8f95a3">成片还在路上…先去上传爆款和直播，调度器会自动推进。</p>');
  document.getElementById('out-list').innerHTML=html;
 }catch(e){document.getElementById('out-list').innerHTML='<p style="color:#f87171">❌ 加载失败：'+esc(e.message)+'，<a href="javascript:loadAll()" style="color:#7cc4ff">点我重试</a></p>';}}
-function loadAll(){paintHistBtn();loadSys();loadLlmStatus();loadUploads();loadProjects();loadQueries();loadOutputs();}
+function loadAll(){paintHistBtn();loadSys();loadLlmStatus();loadLearning();loadUploads();loadProjects();loadQueries();loadOutputs();}
+// ─── 自动学习状态（2027-01-01）：它到底学没学、学到了什么、有没有新样本待学，全摆在这里 ───
+function learnFmtTime(s){if(!s)return '—';try{var d=new Date(String(s).indexOf('T')>=0?s:String(s).replace(' ','T')+'Z');if(isNaN(d.getTime()))return String(s);return d.toLocaleString();}catch(e){return String(s);}}
+async function loadLearning(){try{var s=await api('/api/learning/status');var pill=document.getElementById('p-learn');var st=document.getElementById('learn-state');var box=document.getElementById('learn-detail');var ev=document.getElementById('learn-events');var btn=document.getElementById('btn-learn-compact');
+ var g=s.guide||{};var sm=s.samples||{};var L=s.learning||{};
+ var map={learned:'已自动学习',learning:'正在学习…',pending:'有 '+(L.pending||0)+' 条新样本待学',stale:'手册待刷新',never:'还没学过'};
+ var label='🧠 自动学习：'+(map[L.state]||L.state||'未知')+(g.exists?('（'+learnFmtTime(g.generatedAt)+' · '+g.hitCount+' 条爆款 + '+(g.editSampleCount||0)+' 条审片样本）'):'');
+ var cls='pill '+(L.state==='learned'?'ok':'');
+ if(pill){pill.textContent=label;pill.className=cls;}
+ if(st){st.textContent=label;st.className=cls;}
+ if(box){
+  var parts=[];
+  parts.push('📚 审片样本（已去重）：共 '+sm.unique+' 条'+(sm.duplicates?('，其中 <span style="color:#f59e0b">重复 '+sm.duplicates+' 条</span>'):'')+'；最近一次审片保存：'+learnFmtTime(sm.lastEditAt));
+  if(sm.archive){var a=sm.archive;parts.push('👤 当前老师【'+esc(s.collection||'通用')+'】：删 '+a.cuts+' / 留 '+a.keeps+' / 段落 '+a.segments+' / 改标题 '+a.titles+'（样本等级 '+a.stage+'）');
+   if(a.cutOpenings&&a.cutOpenings.length)parts.push('🚫 你删过的开头：'+a.cutOpenings.map(function(x){return esc(x.opening);}).join('、'));
+   if(a.titleEdits&&a.titleEdits.length)parts.push('✏️ 你改过的标题：'+a.titleEdits.map(function(t){return esc(t.oldTitle||'(AI未命名)')+' → <b style="color:#7cc4ff">'+esc(t.newTitle)+'</b>';}).join('；'));
+  }else parts.push('👤 当前老师还没有审片样本：去桌面端审阅台删几句、改个标题，保存后就会自动学进来。');
+  if(g.exists){parts.push('📖 风格手册：'+(g.stale?'<span style="color:#f59e0b">已过期（下次挑选/重学会刷新）</span>':'最新')+'，'+g.chars+' 字，上次学习耗时 '+Math.round((g.takeMs||0)/1000)+' 秒');
+   if(g.textPreview)parts.push('<details><summary style="cursor:pointer">查看手册内容（节选）</summary><div style="white-space:pre-wrap;margin-top:4px">'+esc(g.textPreview)+'</div></details>');}
+  if(sm.pending>0&&!L.running)parts.push('<span style="color:#f59e0b">⏳ 还有 '+sm.pending+' 条新样本没学进手册，稍后自动学或点「立即重新学习」</span>');
+  box.innerHTML=parts.join('<br>');
+ }
+ if(btn)btn.style.display=(sm.duplicates>0)?'':'none';
+ if(ev){var list=s.events||[];ev.innerHTML=list.length?('<b>最近学习记录</b><br>'+list.slice(0,8).map(function(e){return '· ['+learnFmtTime(e.createdAt)+'] '+esc(e.summary||e.type)+(e.status==='failed'?' ❌':(e.status==='skipped'?' ⏭':''));}).join('<br>')):'暂无学习记录';}
+}catch(e){var st2=document.getElementById('learn-state');if(st2){st2.textContent='🧠 自动学习：状态读取失败（'+e.message+'）';st2.className='pill';}}}
+function learnRelearn(){api('/api/learning/relearn',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})},0).then(function(){toast('已重新学习风格手册','ok');loadLearning();}).catch(function(e){alert('重学失败：'+e.message);loadLearning();});}
+async function learnCompact(doIt){try{
+ if(!doIt){var r0=await api('/api/learning/compact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(r0.wouldRemove>0){toast('发现 '+r0.wouldRemove+' 条重复样本（'+r0.groups+' 组），点「清理重复样本」确认清理','ok');var b0=document.getElementById('btn-learn-compact');if(b0)b0.style.display='';}else toast('没有重复样本，很干净','ok');return;}
+ if(!await askConfirm('确认清理历史重复的学习样本？每组只保留最早的一条，被删的行会先备份到 review_edits_dedupe_backup，可恢复。'))return;
+ var r=await api('/api/learning/compact',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirm:true})});
+ toast('已清理 '+(r.removed||0)+' 条重复样本（已备份）','ok');loadLearning();
+}catch(e){alert('清理失败：'+e.message);}}
 async function loadLlmStatus(){try{const d=await api('/api/llm-status');const el=document.getElementById('llm-status');if(!el)return;
  const tag=(d.cloud?'☁️ ':'🏠 ')+'AI 大脑：'+(d.providerName||d.provider)+(d.model?('（'+d.model+'）'):'')+(d.cloud?' —— 重决策已上云端大模型':' —— 本地模型');
  el.textContent=tag;el.className='pill '+(d.cloud?'ok':'');}catch(e){const el=document.getElementById('llm-status');if(el)el.textContent='AI 大脑：状态获取失败';}}

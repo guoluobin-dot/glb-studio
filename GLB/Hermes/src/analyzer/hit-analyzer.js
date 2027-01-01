@@ -633,6 +633,8 @@ Please output the analysis as the specified JSON structure.`;
       maxTokens: 4096,
       temperature: 0.3,
       parseJson: true,
+      // 分析流水线强制关思考：长 JSON 输出若先写思考链会挤爆 token 预算/超时
+      think: false,
       timeout: 600000
     });
 
@@ -644,7 +646,7 @@ Please output the analysis as the specified JSON structure.`;
         const repaired = await this.ollama.generate(
           '你是 JSON 整理器。只输出 JSON 对象，不要输出任何解释、前言或 markdown。结构：{"genre":"string","total_duration_seconds":number,"structure":[{"segment_type":"hook_opening|tension_build|peak_moment|resolution_cta|outro","start_seconds":number,"end_seconds":number,"description":"string","key_text":"string","emotion_tag":"string","intensity":number}],"themes":[{"theme_name":"string","confidence":number,"keywords":[],"related_segment_indices":[]}],"hook_patterns":[{"hook_text":"string","hook_type":"string","effectiveness":number}],"video_title":"string","opening_script":"string","viral_points":[{"point":"string","evidence":"string","weight":number}],"on_screen_texts":[{"time_seconds":number,"text":"string","type":"title|caption|sticker|cta"}],"cover_candidate":{"time_seconds":number,"reason":"string","suggested_text":"string"},"emotion_curve":[{"start_seconds":number,"end_seconds":number,"emotion":"string","facial_expression":"string","voice_tone":"string","intensity":number}],"rhythm_analysis":{"pace":"fast|medium|slow","speech_density":"high|medium|low","key_moment_interval_seconds":number,"energy_curve":"rising|steady|wave|drop_then_rise"},"copywriting_patterns":[{"pattern_type":"hook|transition|urgency|cta|soft_cta|objection|social_proof|value_prop|trust","text":"string","context":"string","effectiveness":number}]}',
           `将以下视频分析文本整理成上述 JSON 结构（按内容合理归纳，不要空数组凑数）：\n---\n${String(result).slice(0, 6000)}`,
-          { maxTokens: 4096, temperature: 0.1, parseJson: true, timeout: 600000, signal }
+          { maxTokens: 4096, temperature: 0.1, parseJson: true, think: false, timeout: 600000, signal }
         );
         if (repaired && typeof repaired === 'object' && !Array.isArray(repaired)) {
           console.log('[HitAnalyzer] Repair pass succeeded');

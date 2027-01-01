@@ -88,3 +88,51 @@ test('口令式互动句必须被剪掉，教学句不受影响', () => {
   assert.ok(rows[0].text.includes('横膈膜'), '留下的必须是教学句');
   assert.equal(rows.interactCount, 1, '互动计数要如实反映剪掉的条数');
 });
+
+/* 以下四条守住 4-gram 候选索引 + 阈值判定的去重语义（与旧版逐条 LCS 结果一致）。 */
+test('4-gram 索引去重：重复句仍命中，且保留情绪更高的那句的时间位置', () => {
+  const fn = loadPicker();
+  const rows = fn('测试.mp4', [
+    { start: 1000, end: 5000, text: '同学们，气息要吸到最底，然后慢慢给出去' },
+    { start: 6000, end: 9000, text: '气息要吸到最底，然后慢慢给出去！' },
+  ], 'mid', [], [], {});
+  assert.equal(rows.length, 1);
+  assert.equal(rows.dupCount, 1);
+  assert.equal(rows[0].text, '气息要吸到最底，然后慢慢给出去！');
+  assert.equal(rows[0].start, 6000, '替换后时间位置必须跟着新句走');
+  assert.deepEqual(rows.droppedRanges, [[6000, 9000]]);
+});
+
+test('4-gram 索引去重：核心教学词不同（高音/低音）不能判成重复', () => {
+  const fn = loadPicker();
+  const rows = fn('测试.mp4', [
+    { start: 1000, end: 5000, text: '每天练习气息的时候一定要把高音的位置稳住' },
+    { start: 6000, end: 9000, text: '每天练习气息的时候一定要把低音的位置稳住' },
+  ], 'mid', [], [], {});
+  assert.equal(rows.length, 2);
+  assert.equal(rows.dupCount, 0);
+});
+
+test('关闭重复话去除时退回整句复述严格去重（≥12 字）', () => {
+  const fn = loadPicker();
+  const rows = fn('测试.mp4', [
+    { start: 1000, end: 5000, text: '每天练习气息的时候一定要把声音位置稳住' },
+    { start: 6000, end: 9000, text: '每天练习气息的时候一定要把声音位置稳住！' },
+  ], 'mid', [], [], { dedupRepeat: false });
+  assert.equal(rows.length, 1);
+  assert.equal(rows.dupCount, 1);
+  assert.equal(rows.dedupRepeat, false);
+});
+
+test('去重池只保留最近 120 条：被淘汰的旧句不再拦截相同的新句', () => {
+  const fn = loadPicker();
+  const firstText = '讲解教学要点一方法步骤各不同';
+  const segs = [{ start: 1000, end: 2500, text: firstText }];
+  for (let i = 1; i <= 121; i++) {
+    segs.push({ start: 3000 + i * 2000, end: 4500 + i * 2000, text: '讲解教学要点' + String.fromCharCode(0x4e00 + i) + '方法步骤各不同' });
+  }
+  segs.push({ start: 300000, end: 301500, text: firstText });
+  const rows = fn('测试.mp4', segs, 'mid', [], [], {});
+  assert.equal(rows.length, 123);
+  assert.equal(rows.dupCount, 0);
+});

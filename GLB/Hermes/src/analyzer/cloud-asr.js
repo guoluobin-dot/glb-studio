@@ -421,7 +421,9 @@ export class CloudASR {
         if (attempt < this.retries) { await backoff(attempt, signal); continue; }
       }
     }
-    return { ok: false, error: lastErr || '未知失败' };
+    // network=true：重试用尽仍是「连不上/超时」这类网络层错误。
+    // 网络不通时每一片都会以同样方式失败，worker 据此早停，避免 39 片一片片白等十几分钟。
+    return { ok: false, error: lastErr || '未知失败', network: true };
   }
 
   /**
@@ -501,6 +503,7 @@ export class CloudASR {
 
     const errors = [];
     let stopAll = false;   // 配置/额度类错误：立刻停手
+    let netFails = 0;      // 连续网络层失败计数：网络根本不通时不再一片片硬等
     let cursor = 0;        // worker 共享游标
 
     const worker = async () => {
@@ -527,6 +530,11 @@ export class CloudASR {
           return;
         }
         errors.push({ index: ch.index, error: r.error, fatal: false });
+        if (r.network && ++netFails >= 2) {
+          // 连续 2 片都是网络层失败（连不上 / 超时）→ 判定这条云端线路整条不通，直接收手回退本地
+          stopAll = true;
+          return;
+        }
       }
     };
 

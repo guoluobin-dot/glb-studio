@@ -20,18 +20,25 @@ import { fileURLToPath } from 'url';
 import { FFmpegHelper } from '../analyzer/ffmpeg-helper.js';
 import { ASRHelper } from '../analyzer/asr-helper.js';
 import { isInteractionSentence } from '../analyzer/sentence-cutter.js';
+import { styleGuidePrompt, styleExemplarsPrompt } from '../memory/style-guide.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const HOOK_EXTRACT_PROMPT = `You are a viral video hook expert. Given a transcript segment (first 3-5 seconds), determine if it has a strong opening hook and how to improve it.
+const HOOK_EXTRACT_PROMPT = `你是一位短视频爆款钩子评估专家。下面给你一段声乐教学直播切片「开头 3~5 秒的逐字稿原文」，请判断它作为短视频开场钩子的强弱，并给出改进建议。
 
-Output strict JSON:
+评分标准（hook_quality，0~1 必须落在下列档位）：
+- 0.85~1.0 强钩子：反常识观点 / 结果先亮出来 / 直接点名错误示范 / 强冲突或强好奇，第一句话就抓住人
+- 0.60~0.84 有效钩子：有明确问题、痛点或利益点，但表达较平
+- 0.35~0.59 平铺直叙：正常讲课开头，没有特别抓人的设计
+- 0.00~0.34 无钩子：纯寒暄、招呼、过渡语、念标题，或完全不是讲内容
+
+只输出严格 JSON（不要解释文字）：
 {
   "has_hook": true | false,
   "hook_type": "question | shock_value | story | benefit | urgency | curiosity | none",
   "hook_quality": 0.0-1.0,
-  "suggested_hook_text": "improved opening line (optional)",
-  "notes": "brief analysis"
+  "suggested_hook_text": "改写后更抓人的一句开场白（中文，可选）",
+  "notes": "40 字以内中文点评"
 }`;
 
 const SEGMENT_SELECTION_PROMPT = `你是一位专为【声乐教学直播】剪爆款短片的资深剪辑师。下面给你一场直播的全部分段（每段含主题、摘要、钩子分、传播分），以及本主播历史爆款总结出的选段标准。请挑出最能组合成爆款短片的段。
@@ -42,7 +49,7 @@ const SEGMENT_SELECTION_PROMPT = `你是一位专为【声乐教学直播】剪�
 3.【爆款开头】开头段必须有强钩子：反常识观点、成果先亮出来、学员翻车、一句话颠覆认知。
 4.【完整可看】每条成片 = 强钩子开场 → 内容推进 → 自然收尾，段与段连着看不能断。
 5.【宁缺毋滥】没有合格的段就少选，绝不允许拿运营段、寒暄段、水段凑数。
-6.【时长】每条成片 30-90 秒。
+6.【时长】成片总时长以用户消息里的"时长硬约束"为准（随选题档位变化，不是固定 30-90 秒）。
 
 输出严格 JSON（不要任何解释文字）：
 {
@@ -410,7 +417,11 @@ export class Clipper {
     let teachRank = [];
     {
       const scored = segments.map((s) => {
-        const r = this._scoreTeachingSignals(segTexts.get(s.id) || '');
+        // 逐字稿缺失（历史素材 asr_path 为空）时退回摘要：以前固定传空串，
+        // 整场 teaching 全是 0，提示词里每段都变成【教学稀薄/慎选】，
+        // 教学密度这个最重要的筛选信号直接失效。摘要里也有术语/教学词，能起到弱信号作用。
+        const fullText = segTexts.get(s.id) || '';
+        const r = this._scoreTeachingSignals(fullText || String(s.transcript_summary || ''));
         return { id: s.id, theme: s.theme_name || '(无主题)', ...r };
       });
       teachRank = scored.sort((a, b) => b.score - a.score).slice(0, 5);
@@ -485,14 +496,20 @@ export class Clipper {
       selectionConfidence = 0.45;
     } else if (segments.length > 3 && this.ollama) {
       try {
-        const llmResult = await this._llmSelectSegments(scoredSegments, {
+        // 2026-12-29 候选预筛：长直播 250+ 段全量进提示词约 22k tokens，本地 8K 上下文装不下，
+        // Ollama 直接 400（exceeds the available context size），被 catch 后静默退化成启发式。
+        const llmCandidates = this._prescreenForLlm(scoredSegments, { forcedSegmentId: forcedSegId });
+        if (llmCandidates.length < scoredSegments.length) {
+          console.log(`[Clipper] LLM 选段候选预筛：${scoredSegments.length} → ${llmCandidates.length} 段（控制上下文长度）`);
+        }
+        const llmResult = await this._llmSelectSegments(llmCandidates, {
           feedbackBlock,
           lessons,
           forcedSegmentId: forcedSegId,
           openingText: openingRule.text || '',
           duration
         });
-        selectedIds = this._mapSelectedIds(llmResult.selected_segment_ids, segments, scoredSegments);
+        selectedIds = this._mapSelectedIds(llmResult.selected_segment_ids, segments, llmCandidates);
         uncertainties = llmResult.uncertainties || [];
         selectionConfidence = llmResult.confidence || 0.8;
         console.log(`[Clipper] LLM selected ${selectedIds.length} segments, confidence: ${selectionConfidence}`);
@@ -571,7 +588,12 @@ export class Clipper {
         let cutSegs = 0;
         let totalDropped = 0;
         for (const seg of selectedSegments) {
-          const plan = this._planCutsWithoutOps(sentences, seg.startMs, seg.endMs);
+          // 字段兼容：自动选段路径的行是 live_segments 原始行（start_ms/end_ms），
+          // 手动勾选/爆款开头前置的对象是 startMs/endMs —— 只读 startMs 时 undefined 会让
+          // _planCutsWithoutOps 直接判 null，把全部选中段当成"剔完无内容"移出成片（338 全场失败即此）。
+          const segSt = Number(seg.startMs ?? seg.start_ms ?? 0);
+          const segEn = Number(seg.endMs ?? seg.end_ms ?? 0);
+          const plan = this._planCutsWithoutOps(sentences, segSt, segEn);
           if (!plan) {
             rejectedBySentence.push({ id: seg.id, theme: seg.theme_name || '(无主题)', reason: '剔完运营话术后干净内容不足' });
             continue;
@@ -611,7 +633,7 @@ export class Clipper {
         continue;
       }
       try {
-        const hook = await this._extractHook(seg, liveVideo.video_path);
+        const hook = await this._extractHook(seg, liveVideo.video_path, { openingText: segTexts.get(seg.id) || '' });
         hookResults.push({ segmentId: seg.id || seg.segment_index, ...hook });
       } catch (err) {
         console.warn(`[Clipper] Hook extraction failed for segment ${seg.id}: ${err.message}`);
@@ -784,10 +806,14 @@ export class Clipper {
         totalDurationMs += (seg.endMs - seg.startMs);
       }
     } else {
+      /*
+       * 2026-12-31 并行切段：以前逐段串行（3 段 11s+67s+140s 要 21s）。
+       * 现在每段是独立 ffmpeg 任务，最多 4 路并发；配合 clipSegment 的
+       * NVENC p1 + 音频直通，140s 片段约 3s，多段总耗时取决于最长那段。
+       */
+      const tasks = [];
       for (let i = 0; i < project.selected_segments.length; i++) {
         const seg = project.selected_segments[i];
-        // 本段的子区间是否全部切成功（见下面 push 处的注释）
-        let segOk = false;
         // 2026-09-27：段可带 cuts（逐句剔除运营话术后的子区间）——按子区间切多片再拼接，
         // 段中间的运营话术被真正"逐字逐句"剔除；无 cuts 的段保持原行为
         const ranges = Array.isArray(seg.cuts) && seg.cuts.length
@@ -796,32 +822,45 @@ export class Clipper {
         for (let k = 0; k < ranges.length; k++) {
           const { startSec, durationSec } = ranges[k];
           const clipPath = join(projectDir, `${videoName}_clip${i + 1}${ranges.length > 1 ? `_${k + 1}` : ''}.mp4`);
-
+          tasks.push({ segIndex: i, k, multi: ranges.length > 1, startSec, durationSec, clipPath, ok: false });
+        }
+      }
+      const CONCURRENCY = Math.min(4, Math.max(1, tasks.length));
+      let cursor = 0;
+      const worker = async () => {
+        while (true) {
+          const at = cursor++;
+          if (at >= tasks.length) return;
+          const t = tasks[at];
           try {
-            await this.ffmpeg.clipSegment(videoPath, startSec, durationSec, clipPath);
-            clipPaths.push(clipPath);
-            // 只有这个片段的**所有**子区间都切成功，才算这一段成功
-            segOk = true;
-            totalDurationMs += durationSec * 1000;
-            console.log(`[Clipper] Clip ${i + 1}${ranges.length > 1 ? `.${k + 1}` : ''}: ${startSec}s - ${startSec + durationSec}s`);
+            await this.ffmpeg.clipSegment(videoPath, t.startSec, t.durationSec, t.clipPath);
+            t.ok = true;
           } catch (err) {
-            segOk = false;
-            console.error(`[Clipper] Failed to clip segment ${i + 1}.${k + 1}: ${err.message}`);
+            console.error(`[Clipper] Failed to clip segment ${t.segIndex + 1}.${t.k + 1}: ${err.message}`);
           }
         }
+      };
+      await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+
+      // 按原顺序汇总：切片顺序必须保持 hook→正文→closer，不能受并发完成先后影响
+      for (let i = 0; i < project.selected_segments.length; i++) {
+        const seg = project.selected_segments[i];
+        const segTasks = tasks.filter((t) => t.segIndex === i);
+        let segOk = segTasks.length > 0;
+        for (let k = 0; k < segTasks.length; k++) {
+          const t = segTasks[k];
+          if (!t.ok) {
+            segOk = false;
+            continue;
+          }
+          clipPaths.push(t.clipPath);
+          // 只有这个片段的**所有**子区间都切成功，才算这一段成功
+          totalDurationMs += t.durationSec * 1000;
+          console.log(`[Clipper] Clip ${t.segIndex + 1}${t.multi ? `.${t.k + 1}` : ''}: ${t.startSec}s - ${t.startSec + t.durationSec}s`);
+        }
         /*
-         * 2026-10-05 修：okSegments.push(seg) 原先写在**子区间循环体内**。
-         *
-         * 一段有 N 个 cuts（正常情况：删掉中间一段就得到 2 个区间）就会被 push N 次，
-         * 于是 okSegments 比 selected_segments 长，接着下面那句
-         * "okSegments.length !== selected_segments.length → 收敛" 反而会把
-         * **重复的段写回库**。
-         *
-         * 后果全是静默的：generator 按数组下标累计字幕偏移，于是重复段的字幕
-         * 被放到画面已经切走之后（字幕整体错位）；resume-clip 会拿这份被污染的数组
-         * 再切一遍，成片里出现重复画面。
-         *
-         * 判据必须是"这段的所有子区间都成功"，而不是"每成功一个子区间就记一次"。
+         * 2026-10-05 修：okSegments 必须按"段"收录且只在全部子区间成功时收录一次。
+         * 以前写在子区间循环体内导致重复段写回库 → 字幕错位、成片重复画面。
          */
         if (segOk) okSegments.push(seg);
       }
@@ -961,16 +1000,30 @@ export class Clipper {
     }
 
     // ② 全场挑钩子最强的（避开纯"待分类"兜底段，它们没有真实钩子分）
+    //    2026-12-29：只看 hook_quality 会把「人生无失败，过程最重要」这类高钩子分、
+    //    但零教学价值的闲聊/感悟段推成开头（286 号直播实测选中了它，接不上正文）。
+    //    改成 钩子分 + 记忆主题命中 + 教学密度 的综合分；拿不到教学分/主题分时
+    //    退化成按钩子分排序，行为与旧版一致。
     if (!chosen) {
+      const scoredById = new Map((scored || []).map((s) => [segId(s), s]));
+      const openScore = (s) => {
+        const sc = scoredById.get(segId(s)) || s;
+        const hook = Number(sc.hook_quality ?? 0);
+        const theme = Number(sc.maxThemeSim ?? 0);
+        const teach = Number(sc._teachingScore ?? sc._teaching_score ?? 0);
+        return hook * 0.45 + theme * 0.2 + teach * 0.35;
+      };
       const candidates = usable
         .filter((s) => s.theme_name && s.theme_name !== '待分类' && durMs(s) >= 8000)
         .filter((s) => {
           // 钩子分只有中位数的多半是兜底段，排序时也压后
           return Number(s.hook_quality || 0) >= 0.5;
         })
-        .sort((a, b) => (b.hook_quality || 0) - (a.hook_quality || 0) || startMs(a) - startMs(b));
+        .sort((a, b) => openScore(b) - openScore(a)
+          || Number(b.hook_quality || 0) - Number(a.hook_quality || 0)
+          || startMs(a) - startMs(b));
       chosen = candidates[0] || null;
-      reason = chosen ? '全场钩子分最高' : '没有值得前置的段落';
+      reason = chosen ? '全场综合分最高（钩子×0.45 + 主题命中×0.2 + 教学密度×0.35）' : '没有值得前置的段落';
     }
     if (!chosen) return { prepend: null, reason, enabled: true, takenSec: 0 };
 
@@ -1080,25 +1133,40 @@ export class Clipper {
    */
   _mapSelectedIds(rawIds, segments, scoredSegments) {
     if (!Array.isArray(rawIds) || rawIds.length === 0) return [];
-    const byDbId = new Map(segments.map(s => [(s.id ?? s.segment_index), s]));
-    const direct = rawIds.filter(id => byDbId.has(id));
-    if (direct.length > 0) {
-      if (direct.length < rawIds.length) {
-        console.warn(`[Clipper] ${rawIds.length - direct.length} 个 LLM 返回 id 无匹配已丢弃: ${rawIds.filter(id => !byDbId.has(id))}`);
-      }
-      return direct;
-    }
+    const byDbId = new Map(segments.map(s => [Number(s.id ?? s.segment_index), s]));
+    const candidates = Array.isArray(scoredSegments) ? scoredSegments : [];
     const mapped = [];
-    for (const n of rawIds) {
-      const seg = scoredSegments[Number(n) - 1];
-      if (seg) mapped.push(seg.id ?? seg.segment_index);
+    const seen = new Set();
+    const unmapped = [];
+    let usedIndexFallback = 0;
+    for (const raw of rawIds) {
+      const n = Number(raw);
+      if (!Number.isFinite(n)) { unmapped.push(raw); continue; }
+      // 1) 优先按真实 DB id 精确匹配
+      if (byDbId.has(n)) {
+        const id = Number(byDbId.get(n).id ?? byDbId.get(n).segment_index);
+        if (!seen.has(id)) { seen.add(id); mapped.push(id); }
+        continue;
+      }
+      // 2) 再按“候选列表 1-based 序号”换算（Qwen 等小模型常返回行首序号）
+      //    逐条回退而不是“整批全是序号才回退”，兼容同一响应里混着 DB id 与序号的输出。
+      const seg = candidates[n - 1];
+      if (seg) {
+        const id = Number(seg.id ?? seg.segment_index);
+        usedIndexFallback++;
+        if (!seen.has(id)) { seen.add(id); mapped.push(id); }
+        continue;
+      }
+      unmapped.push(raw);
     }
-    if (mapped.length > 0) {
-      console.warn(`[Clipper] LLM 返回的似乎是列表序号而非 DB id，已换算: ${rawIds} -> ${mapped}`);
-      return mapped;
+    if (usedIndexFallback > 0) {
+      console.warn(`[Clipper] LLM 返回中 ${usedIndexFallback} 项为列表序号而非 DB id，已换算: ${rawIds} -> ${mapped}`);
     }
-    console.warn(`[Clipper] LLM 返回的 id 全部无效: ${rawIds}`);
-    return [];
+    if (unmapped.length > 0) {
+      console.warn(`[Clipper] ${unmapped.length} 个 LLM 返回 id 无匹配已丢弃: ${unmapped}`);
+    }
+    if (mapped.length === 0) console.warn(`[Clipper] LLM 返回的 id 全部无效: ${rawIds}`);
+    return mapped;
   }
 
   /**
@@ -1137,6 +1205,59 @@ export class Clipper {
     }
 
     return selected;
+  }
+
+  /**
+   * 选段 LLM 的候选预筛（2026-12-29）。
+   *
+   * 为什么要它：长直播一场 250+ 个分段，逐段列进提示词约 22k tokens，
+   * 而本地 8K 上下文（performance.heavyCtx=8192）根本装不下 —— Ollama 直接回 400
+   * "request exceeds the available context size"，异常被 catch 后静默退化成启发式选段，
+   * 选段模型其实一次都没跑过（286 号直播实测：400 → heuristic）。
+   * 这里按 综合分/主题多样性/教学密度 预筛到几十段，让提示词落回上下文里。
+   * 规则保持确定性：强制开头段必进、每个主题最多 2 段、教学密度靠前的必进。
+   */
+  _prescreenForLlm(scoredSegments, extra = {}) {
+    const total = scoredSegments.length;
+    const rawLimit = Number(extra.limit) || Number(this.config.performance?.llmCandidateLimit) || 36;
+    const limit = Math.max(8, Math.min(rawLimit, total));
+    if (total <= limit) return scoredSegments;
+
+    const keep = new Map();
+    const segId = (s) => s.id ?? s.segment_index;
+    const add = (s) => { if (s) keep.set(segId(s), s); };
+
+    // ① 记忆指定开头必进
+    if (extra.forcedSegmentId != null) {
+      add(scoredSegments.find((s) => segId(s) === extra.forcedSegmentId));
+    }
+    // ② 综合分靠前 + 主题多样性（每个主题最多 2 段），占 60% 名额
+    const quotaComposite = Math.max(4, Math.floor(limit * 0.6));
+    const themeCount = new Map();
+    for (const s of scoredSegments) {
+      if (keep.size >= quotaComposite) break;
+      const k = s.theme_name || '(无主题)';
+      if (k === '待分类') continue;
+      const n = themeCount.get(k) || 0;
+      if (n >= 2) continue;
+      add(s);
+      themeCount.set(k, n + 1);
+    }
+    // ③ 教学密度靠前的补位（到 85%）
+    const quotaTeach = Math.max(quotaComposite, Math.floor(limit * 0.85));
+    const byTeach = [...scoredSegments].sort(
+      (a, b) => (b._teachingScore || 0) - (a._teachingScore || 0) || (b.compositeScore || 0) - (a.compositeScore || 0)
+    );
+    for (const s of byTeach) {
+      if (keep.size >= quotaTeach) break;
+      add(s);
+    }
+    // ④ 综合分剩余补满
+    for (const s of scoredSegments) {
+      if (keep.size >= limit) break;
+      add(s);
+    }
+    return [...keep.values()].sort((a, b) => (b.compositeScore || 0) - (a.compositeScore || 0));
   }
 
   /**
@@ -1180,19 +1301,22 @@ ${hardRules.join('\n')}
 
     // 2026-09-27：注入爆款结构标准（DeepSeek 学记忆库爆款提炼，产物 data/clip-standard.json）
     const standardBlock = this._clipStandardBlock();
+    // 2026-12-30：再注入《历史爆款风格手册》——本地模型通读全部已发布爆款后提炼的选材规律
+    const styleBlock = styleGuidePrompt(this.store, { maxChars: 1000 });
+    const exemplarBlock = styleExemplarsPrompt(this.store, {});
 
-    const userPrompt = `从下面这场直播的全部分段里，挑出最能组合成爆款短片的段。
+    const userPrompt = `从下面这场直播的候选分段里（已按综合分/教学密度/主题多样性预筛），挑出最能组合成爆款短片的段。
 
 【本主播历史爆款结构标准（由记忆库爆款学习提炼，必须遵守）】
 ${standardBlock}
-
+${styleBlock ? `\n${styleBlock}\n` : ''}${exemplarBlock ? `\n${exemplarBlock}\n` : ''}
 【每段 teaching 字段怎么读】0~1，由该段逐字稿里的确定性信号算出（现场示范指令、纠错对比、逐字拆解、声乐术语、跟练步骤的出现密度），不是让你猜的。
 teaching≥0.5 且标【高教学密度】= 实操密度高的候选，优先选；标【教学稀薄/慎选】的段基本是闲聊或纯运营，除非钩子极强否则不要。
 
 Available segments:
 ${segmentList}
 ${userRules}
-Target: Create ${Math.min(this.maxClips, scoredSegments.length)} distinct clips, each ${dur.min}-${dur.max} seconds, covering different themes.
+Target: 选出能拼成【一条】成片的段（成片目标 ${dur.target} 秒，允许区间 ${Math.round(dur.target * 0.7)}~${Math.round(dur.target * 1.3)} 秒），主题聚焦、段与段顺承，不要为凑数选平庸段。
 ★ 时长硬约束：这些片段拼起来是【一条】成片，目标总时长 ${dur.target} 秒（选题档位：${dur.label}）。
 所有选中片段的时长加总必须落在 ${Math.round(dur.target * 0.7)}~${Math.round(dur.target * 1.3)} 秒之间——
 不够就多选，超了就砍掉最弱的；宁可少选也不要为了凑数选平庸段。
@@ -1203,16 +1327,26 @@ NOT the list numbers (1., 2., 3., ...) at the line starts.
 
 输出紧凑 JSON，不要任何解释文字，uncertainties 最多 3 条。`;
 
-    const result = await this.ollama.generate(SEGMENT_SELECTION_PROMPT, userPrompt, {
-      // 本机 8B 实测约 5~7 tok/s：输出上限给太大（原 2048）会撞 180s 超时被 abort，
-      // 于是静默退化成启发式选段 —— 表现为"记忆形同没接上"。这里收紧输出 + 放宽超时。
-      maxTokens: 900,
+    // 「思考模式」唯一接入的决策点：选段是整条链路里最需要权衡的一步。
+    // 实测同一条 286 选段提示词：直出 8.2s / 373 tok / 选出 4 段；思考 38.8s / 2029 tok /
+    // 选出 2 段（JSON 同样合法）。其余结构化调用（分段、主题匹配、钩子、字幕纠错）强制直出。
+    const thinkOn = this.config?.ollama?.enableThinking === true;
+    const selOpts = (think) => ({
+      // 思考链也计入 max_tokens：开着时要比直出多留 2~3 倍预算，否则正文会被截空
+      maxTokens: think ? 3200 : 900,
       timeout: 600000,
       temperature: 0.3,
       parseJson: true,
+      think,
       // 与分段共用同一 num_ctx：切 tier 会改 num_ctx，导致 KV 缓存全部失效重新 prefill（实测 173ms → 38s）
       tier: 'heavy',
     });
+    let result = await this.ollama.generate(SEGMENT_SELECTION_PROMPT, userPrompt, selOpts(thinkOn));
+    const unusable = (r) => !r || typeof r !== 'object' || !Array.isArray(r.selected_segment_ids) || r.selected_segment_ids.length === 0;
+    if (thinkOn && unusable(result)) {
+      console.warn('[Clipper] 思考模式选段输出不可用，自动改直出重试一次');
+      result = await this.ollama.generate(SEGMENT_SELECTION_PROMPT, userPrompt, selOpts(false));
+    }
 
     return {
       selected_segment_ids: result?.selected_segment_ids || [],
@@ -1235,6 +1369,8 @@ NOT the list numbers (1., 2., 3., ...) at the line starts.
    *   4. 已经落在区间内 → 不动
    */
   _trimToTargetDuration(picked, dur, opts = {}) {
+    // 2026-12-30：配置 clipper.autoTrimToTarget=false 时跳过时长收口（以前这个开关没人读）
+    if (this.config?.clipper?.autoTrimToTarget === false) return picked;
     const segMs = (s) => {
       if (Array.isArray(s.cuts) && s.cuts.length) {
         return s.cuts.reduce((a, c) => a + Math.max(0, (c.en ?? 0) - (c.st ?? 0)), 0);
@@ -1590,7 +1726,7 @@ ${fmt(st.teaching_signals)}
       const list = shots.map((x, i) => `${i}号：${x.seg.role || 'body'}段《${(x.seg.theme_name || '').slice(0, 16)}》`).join('\n');
       const text = await this.ollama.describe(images,
         `你是短视频画面导演。给下面每张剧照的“视觉爆款价值”打分（人物状态/表情张力/画面信息量/封面潜力综合）。只输出JSON：{"verdicts":[{"idx":序号,"visual_score":0-1,"note":"十字内点评"}]}\n${list}`,
-        { timeout: 300000, maxTokens: 1024 });
+        { timeout: 300000, maxTokens: 1024, think: false });
       if (!text) return [];
       const fence = String(text).match(/```(?:json)?\s*([\s\S]*?)```/);
       const arr = (() => { try { return (JSON.parse((fence ? fence[1] : String(text).slice(String(text).indexOf('{'))).trim()).verdicts) || []; } catch { return []; } })();
@@ -1606,28 +1742,40 @@ ${fmt(st.teaching_signals)}
   }
 
   /**
-   * Extract and evaluate the hook (first 3-5 seconds) of a segment.
+   * 评估一段的开头钩子强弱（0~1）。
+   *
+   * 2026-12-29 修：
+   *  ① 以前拿 transcript_summary（那是「讲解咬字清晰与腔体关系」这种主题摘要，不是开场白）
+   *     当开场原文喂给英文提示词，模型只能回「太学术、不是钩子」→ 所有段一律 0.1~0.2，
+   *     把分析阶段本来正常的 0.75 也覆盖成 0.2。
+   *  ② 现在优先用该段逐字稿原文开头（options.openingText）；没有逐字稿时不再让模型凭摘要瞎打分，
+   *     直接沿用分析阶段的 hook_quality（那时它看过原文）。提示词同步改成中文评分档位。
    */
-  async _extractHook(segment, videoPath) {
-    // Try to get transcript for the first 5 seconds of the segment
-    // For now, use the transcript_summary as proxy
-    const hookText = (segment.transcript_summary || '').substring(0, 200);
+  async _extractHook(segment, videoPath, options = {}) {
+    const clamp01 = (x) => Math.max(0, Math.min(1, Number.isFinite(Number(x)) ? Number(x) : 0.5));
+    const baseQ = clamp01(Number(segment.hook_quality ?? 0.5));
+    const summary = String(segment.transcript_summary || '');
+    const rawText = String(options.openingText || '').trim();
+    // 历史素材 asr_path 为空时没有逐字稿；摘要偶有退化成本文前 200 字截断的（旧版分析），
+    // 这种带口语特征/长度才当开场原文用，真正的主题摘要不冒充开场白。
+    const summaryLooksRaw = summary.length >= 40 && /[我你他咱这那吧啊呢嘛？?]/.test(summary);
+    const opening = rawText || (summaryLooksRaw ? summary : '');
+    const fallback = (note) => ({
+      has_hook: baseQ >= this.minHookQuality,
+      hook_type: 'unknown',
+      hook_quality: baseQ,
+      suggested_hook_text: '',
+      notes: note
+    });
+    if (!this.ollama) return fallback('No LLM available for hook analysis');
+    if (!opening) return fallback(`无逐字稿原文（仅有主题摘要「${summary.slice(0, 20)}」），沿用分析阶段钩子分 ${baseQ.toFixed(2)}`);
 
-    if (!this.ollama) {
-      return {
-        has_hook: segment.hook_quality > this.minHookQuality,
-        hook_type: 'unknown',
-        hook_quality: segment.hook_quality || 0.5,
-        suggested_hook_text: '',
-        notes: 'No LLM available for hook analysis'
-      };
-    }
+    const hookText = opening.substring(0, 200);
+    const userPrompt = `段主题：《${segment.theme_name || '未分类'}》
+时长：${Math.round(((segment.end_ms || 0) - (segment.start_ms || 0)) / 1000)} 秒
+开头原文：「${hookText}」
 
-    const userPrompt = `Evaluate this opening hook for a short viral video:
-
-Transcript excerpt (first 3-5 seconds): "${hookText}"
-
-Evaluate and output as specified JSON.`;
+按系统提示的评分档位给出结果。`;
 
     try {
       const result = await this.ollama.generate(HOOK_EXTRACT_PROMPT, userPrompt, {
@@ -1635,25 +1783,23 @@ Evaluate and output as specified JSON.`;
         timeout: 300000,
         temperature: 0.3,
         parseJson: true,
-        tier: 'heavy', // 与分段/匹配同 num_ctx，避免切换上下文触发重新 prefill
+        think: false,
+        tier: 'heavy',
       });
-
+      let q = Number(result?.hook_quality);
+      if (!Number.isFinite(q)) q = baseQ;
+      if (q > 1) q = q / 100;            // 兼容模型输出 0~100
+      q = clamp01(q);
       return {
-        has_hook: result?.has_hook || false,
+        has_hook: result?.has_hook === true || q >= this.minHookQuality,
         hook_type: result?.hook_type || 'none',
-        hook_quality: result?.hook_quality || 0.5,
+        hook_quality: Math.round(q * 100) / 100,
         suggested_hook_text: result?.suggested_hook_text || '',
         notes: result?.notes || ''
       };
     } catch (err) {
       console.warn(`[Clipper] Hook LLM analysis failed: ${err.message}`);
-      return {
-        has_hook: segment.hook_quality > this.minHookQuality,
-        hook_type: 'unknown',
-        hook_quality: segment.hook_quality || 0.5,
-        suggested_hook_text: '',
-        notes: `Fallback: ${err.message}`
-      };
+      return fallback(`Fallback: ${err.message}`);
     }
   }
 

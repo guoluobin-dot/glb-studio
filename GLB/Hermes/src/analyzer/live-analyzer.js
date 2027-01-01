@@ -413,6 +413,11 @@ export class LiveAnalyzer {
     this.prescreen = config.performance?.prescreen !== false;
     this.prescreenMinChars = clampNum(config.performance?.prescreenMinChars, 260, 0, 5000);
     this.prescreenMinDensity = clampNum(config.performance?.prescreenMinDensity, 1.6, 0, 50);
+    // 分块分析的并发路数（2026-12-30）。LocModel 的 llama-server 默认 -np 4：
+    // 实测同一套 prompt（~3.6k tokens）下，2 路并行吞吐≈1.65 倍、4 路≈2.4 倍
+    //（单路 3.3s/块 → 4 路时等效 1.4s/块）。默认 3 路；LocModel 并发调成 1 时
+    // 请求会在服务端排队，只是退回串行，不会报错。
+    this.chunkConcurrency = clampNum(config.performance?.chunkConcurrency, 3, 1, 6);
     // 2026-09-27：输出预算按通道分档。
     // 本地 8B 约 5tok/s，给小了 JSON 会被掐断成半截（历史上整批报废 → 90 秒等分兜底），
     // 而超时预算有 10 分钟，翻倍输出只多花 ~20 秒，换一次成功远比省这点时间划算。
@@ -623,18 +628,20 @@ export class LiveAnalyzer {
       // Step 3: Analyze each chunk for theme segments
       // 注意：LLM 只返回相对 chunk 起始的偏移秒，调用方再换算成绝对时间
       // （LLM 不知道全文时间轴，直接让它报绝对秒会幻觉，如全报 0~180s）
+      //
+      // 2026-12-30：从逐块串行改成"有界并发 + 按块序回收"。
+      // 3 小时直播有 40+ 块，串行时每一块都在等上一块生成完（单块 prompt 4k tokens 级别，
+      // 实测整场 44 块曾跑出 60 分钟）。LocModel 的 llama-server 按 -np N 开了多槽位，
+      // 并发请求能进 continuous batching；前面预筛与跳过逻辑保持同步执行，结果按块序拼回，
+      // 保证 _mergeSegments 拿到的仍是时间有序的段。
       let allSegments = [];
       let failedChunks = 0;
       let skippedChunks = 0;
       health.chunks = chunks.length;
+      const chunkTasks = [];
       for (let i = 0; i < chunks.length; i++) {
-        // 每块之前查一次取消。3 小时直播几十个块，
-        // 不查的话用户点了取消还得等几十分钟。
-        throwIfAborted();
         const chunkText = ASRHelper.transcriptToText(chunks[i]);
-
-        // 预筛：本地信号判定无价值就直接跳过,不进 GPU 队列。
-        // 这是把 3 小时直播从"几十分钟"压到"几分钟"的关键一刀。
+        // 预筛：本地信号判定无价值就直接跳过，不进 GPU 队列。
         const pre = this.prescreen
           ? this._prescreenChunk(chunks[i], chunkText, mem)
           : { keep: true, reason: '预筛已关闭', density: 0, hits: 0 };
@@ -644,14 +651,40 @@ export class LiveAnalyzer {
           console.log(`[LiveAnalyzer] 跳过块 ${i + 1}/${chunks.length}: ${pre.reason}`);
           continue;
         }
-
-        console.log(`[LiveAnalyzer] Analyzing chunk ${i + 1}/${chunks.length} (${chunkText.length} chars, ${pre.reason})`);
-
         const first = chunks[i][0] || {};
         const last = chunks[i][chunks[i].length - 1] || {};
         const chunkStartSec = (first.start ?? first.start_ms ?? 0) / 1000;
         const chunkEndSec = Math.max((last.end ?? last.end_ms ?? 0) / 1000, chunkStartSec + 1);
-        const chunkSegments = await this._analyzeChunk(chunks[i], i, chunkStartSec, chunkEndSec, mem, signal);
+        chunkTasks.push({ i, chunkText, pre, chunkStartSec, chunkEndSec });
+      }
+      const conc = Math.max(1, Math.min(Number(this.chunkConcurrency) || 3, chunkTasks.length || 1, 6));
+      if (chunkTasks.length) {
+        console.log(`[LiveAnalyzer] 分块分析：并发 ${conc} 路，待分析 ${chunkTasks.length} 块（跳过 ${skippedChunks} 块，共 ${chunks.length} 块）`);
+      }
+      const results = new Array(chunkTasks.length);
+      let nextIdx = 0;
+      const worker = async () => {
+        for (;;) {
+          throwIfAborted();
+          const k = nextIdx++;
+          if (k >= chunkTasks.length) return;
+          const task = chunkTasks[k];
+          const i = task.i;
+          console.log(`[LiveAnalyzer] Analyzing chunk ${i + 1}/${chunks.length} (${task.chunkText.length} chars, ${task.pre.reason})`);
+          try {
+            const segs = await this._analyzeChunk(chunks[i], i, task.chunkStartSec, task.chunkEndSec, mem, signal);
+            results[k] = Array.isArray(segs) ? segs : [];
+          } catch (err) {
+            if (err?.name === 'AbortError' || err?.userCancelled || signal?.aborted) throw err;
+            console.warn(`[LiveAnalyzer] chunk ${i + 1} 分析异常：${err?.message || err}`);
+            results[k] = [];
+          }
+        }
+      };
+      await Promise.all(Array.from({ length: conc }, () => worker()));
+      for (let k = 0; k < chunkTasks.length; k++) {
+        const task = chunkTasks[k];
+        const chunkSegments = results[k] || [];
         if (chunkSegments.length > 0) {
           health.chunkOk++;
           health.llmSegments += chunkSegments.length;
@@ -661,9 +694,9 @@ export class LiveAnalyzer {
         }
         for (const seg of chunkSegments) {
           // 相对偏移 → 绝对秒，并钳制在 chunk 范围内
-          seg.start_seconds = Math.min(Math.max(chunkStartSec + (seg.start_seconds || 0), chunkStartSec), chunkEndSec);
-          seg.end_seconds = Math.min(Math.max(chunkStartSec + (seg.end_seconds || seg.start_seconds + 30), chunkStartSec + 1), chunkEndSec);
-          if (seg.end_seconds <= seg.start_seconds) seg.end_seconds = Math.min(seg.start_seconds + 30, chunkEndSec);
+          seg.start_seconds = Math.min(Math.max(task.chunkStartSec + (seg.start_seconds || 0), task.chunkStartSec), task.chunkEndSec);
+          seg.end_seconds = Math.min(Math.max(task.chunkStartSec + (seg.end_seconds || seg.start_seconds + 30), task.chunkStartSec + 1), task.chunkEndSec);
+          if (seg.end_seconds <= seg.start_seconds) seg.end_seconds = Math.min(seg.start_seconds + 30, task.chunkEndSec);
           allSegments.push(seg);
         }
       }
@@ -1138,6 +1171,10 @@ IMPORTANT: start_seconds/end_seconds must be RELATIVE offsets from the chunk sta
         timeout: this.llmTimeoutMs,
         temperature: 0.3,
         parseJson: false,
+        // 结构化批量任务强制关思考：开了思考模式后模型先把预算花在思考链上，
+        // 实测匹配批（20 段）从 111s 变 463s 且覆盖率 0/20（JSON 被思考挤爆）。
+        // 思考开关只影响对话/文案类调用，流水线分析一律直出。
+        think: false,
         tier: 'heavy',
         // 这一步是整场分析里最慢的一次调用（几十秒到几分钟）。
         // 不传 signal 的话用户点了取消它照跑到底，整条分析要等它返回才 unwind。
@@ -1228,22 +1265,32 @@ IMPORTANT: start_seconds/end_seconds must be RELATIVE offsets from the chunk sta
       : '';
 
     const batchSize = this.matchBatchSize;
+    // 2026-12-30：批次数并行（与分块分析共用 chunkConcurrency）。
+    // 以前 6~10 批串行，每批 20 段要生成 2~3k tokens（实测单批 ~111s），光匹配阶段就 10 分钟；
+    // LocModel 多槽位下并行跑批，每批写自己的 batch 对象，互不影响，批序无关紧要。
+    const batches = [];
     for (let b = 0; b < allSegments.length; b += batchSize) {
-      /*
-       * 2026-10-12 加取消检查点。
-       *
-       * 这一段是整场分析里墙钟时间最长的一段：150 段 / 每批 20 = 8 批云端请求，
-       * 每批几十秒，取消点却要到分析末尾才有机会生效 ——
-       * 用户点了取消，剩下 7 批照发照烧 token，空跑十几分钟。
-       */
-      this._run?.throwIfAborted?.();
-      const batch = allSegments.slice(b, b + batchSize);
-      const ok = await this._matchBatchWithLlm(batch, hitThemes, themeList, lessonBlock);
-      if (!ok) {
-        console.warn(`[LiveAnalyzer] 段 ${b}-${b + batch.length - 1} LLM 匹配覆盖不足，未覆盖部分走关键词兜底`);
-        fallbackAll(batch);
-      }
+      batches.push({ b, batch: allSegments.slice(b, b + batchSize) });
     }
+    const conc = Math.max(1, Math.min(Number(this.chunkConcurrency) || 3, batches.length || 1, 4));
+    if (batches.length > 1) {
+      console.log(`[LiveAnalyzer] 主题匹配：并发 ${conc} 路，共 ${batches.length} 批（每批 ${batchSize} 段，共 ${allSegments.length} 段）`);
+    }
+    let nextBatch = 0;
+    const worker = async () => {
+      for (;;) {
+        this._run?.throwIfAborted?.();
+        const idx = nextBatch++;
+        if (idx >= batches.length) return;
+        const { b, batch } = batches[idx];
+        const ok = await this._matchBatchWithLlm(batch, hitThemes, themeList, lessonBlock);
+        if (!ok) {
+          console.warn(`[LiveAnalyzer] 段 ${b}-${b + batch.length - 1} LLM 匹配覆盖不足，未覆盖部分走关键词兜底`);
+          fallbackAll(batch);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: conc }, () => worker()));
   }
 
   /**
@@ -1278,6 +1325,8 @@ theme_id 必须用 [id=] 里的数字id；无好匹配则空数组+null+needs_us
         timeout: this.llmTimeoutMs,
         temperature: 0.2,
         parseJson: true,
+        // 结构化匹配同样强制关思考（见 _analyzeChunkOnce 的说明）
+        think: false,
         // 与分段共用同一 num_ctx：切 tier 会改 num_ctx 导致 KV 缓存失效、重新 prefill（实测 173ms → 38s）
         tier: 'heavy',
         signal: this._run?.signal ?? null,

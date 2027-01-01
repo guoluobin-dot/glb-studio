@@ -30,6 +30,38 @@ const SURNAMES = new Set(('王李张刘陈杨黄赵吴周徐孙马朱胡郭何�
   .split(''));
 const COMPOUND_SURNAMES = ['欧阳', '司马', '上官', '诸葛', '东方', '皇甫', '尉迟', '公孙', '令狐', '慕容'];
 
+/*
+ * 2026-12-30：常见姓氏的无调拼音分组。
+ * 为什么需要：ASR 会把老师的姓整场稳定听错成同音姓氏 —— 实测 338 这场
+ * 「朱老师」出现 57 次、「祝老师」只有 12 次，而这位老师本名是祝老师。
+ * 旧算法把出现次数最多的「朱老师」当正名，反而建议「祝老师→朱老师」，
+ * 全网建议的目标全被带偏。同音姓氏现在视作"同音混淆位"，并以素材归属
+ * （collection，即 IP 正名）为准，不再按出现次数反客为主。
+ */
+const PINYIN_GROUPS = {
+  wang: '王汪', li: '李黎', zhang: '张', liu: '刘', chen: '陈', cheng: '程', yang: '杨', huang: '黄',
+  zhao: '赵', wu: '吴武', zhou: '周', xu: '徐许', sun: '孙', ma: '马', zhu: '朱祝', hu: '胡',
+  guo: '郭', he: '何贺', gao: '高', lin: '林', luo: '罗', zheng: '郑', liang: '梁', xie: '谢',
+  song: '宋', tang: '唐汤', han: '韩', feng: '冯', deng: '邓', cao: '曹', peng: '彭', zeng: '曾',
+  xiao: '肖', tian: '田', dong: '董', yuan: '袁', pan: '潘', yu: '于余', jiang: '蒋姜江', cai: '蔡',
+  du: '杜', ye: '叶', su: '苏', wei: '魏韦', lv: '吕', ding: '丁', ren: '任', shen: '沈',
+  yao: '姚', lu: '卢陆', cui: '崔', zhong: '钟', tan: '谭', fan: '范', jin: '金', shi: '石史施',
+  liao: '廖', jia: '贾', xia: '夏', fu: '付', fang: '方', bai: '白', zou: '邹', meng: '孟',
+  xiong: '熊', qin: '秦覃', qiu: '邱', yin: '尹', xue: '薛', yan: '闫严', duan: '段', lei: '雷',
+  hou: '侯', long: '龙', tao: '陶', gu: '顾', mao: '毛', hao: '郝', gong: '龚', shao: '邵',
+  wan: '万', qian: '钱', dai: '戴', mo: '莫', kong: '孔', xiang: '向', ni: '倪', shu: '舒',
+  wen: '温文', kang: '康',
+};
+const SURNAME_PINYIN = new Map();
+for (const [py, chars] of Object.entries(PINYIN_GROUPS)) for (const ch of chars) SURNAME_PINYIN.set(ch, py);
+
+/** 两个单字姓氏是否同音（朱↔祝、徐↔许、王↔汪…） */
+export function sameSurnameSound(a, b) {
+  if (!a || !b || a === b || a.length !== 1 || b.length !== 1) return false;
+  const pa = SURNAME_PINYIN.get(a);
+  return !!pa && pa === SURNAME_PINYIN.get(b);
+}
+
 /** 指示代词/口语高频词：出现在人名位置上很可疑，但也常常真是口语，绝不自动改 */
 const GENERIC = new Set(['这', '那', '你', '我', '他', '她', '咱', '俺', '大家', '各位', '所有', '每个', '任何', '我们', '你们', '他们', '同学', '学生', '一位', '那个', '这个']);
 
@@ -76,7 +108,10 @@ function differsOnlyByConfusables(a, b, conf) {
     diff++;
     if (diff > 2) return false;
     const set = conf.get(a[i]);
-    if (!set || !set.has(b[i])) return false;
+    if (set && set.has(b[i])) continue;
+    // 同音姓氏（朱↔祝）同样算混淆位：ASR 把姓氏听成同音字是常态
+    if (sameSurnameSound(a[i], b[i])) continue;
+    return false;
   }
   return diff > 0;
 }
@@ -134,14 +169,32 @@ export function suggestCorrections(sentences = [], opts = {}) {
   const confirmed = new Set((opts.confirmedPairs || []).map((p) => String(p)));
   const found = extractAppellations(sentences);
   const byToken = new Map(found.map((f) => [f.token, f]));
-  const anchors = (opts.anchors || []).length
+  const ipTok = String(opts.ipName || '').trim();
+  /*
+   * 2026-12-30：IP 正名（素材归属的老师名）是唯一权威正名。
+   * 同后缀的其它锚点（例如被 ASR 听成 57 次的「朱老师」）一律让位，
+   * 所有纠正建议都指向 IP 名，而不是指向"出现最多的变体"。
+   */
+  let anchors = (opts.anchors || []).length
     ? opts.anchors
     : found.slice(0, 3).map((f) => ({ stem: f.stem, suffix: f.suffix, count: f.count, auto: true }));
+  if (ipTok) {
+    const ipSuf = SUFFIXES.find((suf) => ipTok.endsWith(suf) && ipTok.length > suf.length);
+    if (ipSuf) {
+      const ipStem = ipTok.slice(0, -ipSuf.length);
+      const rest = anchors.filter((a) => a.suffix !== ipSuf || a.stem === ipStem);
+      const ipAnchor = rest.find((a) => a.stem === ipStem && a.suffix === ipSuf)
+        || { stem: ipStem, suffix: ipSuf, count: (byToken.get(ipTok) || {}).count || 0, auto: true };
+      if (!rest.includes(ipAnchor)) rest.unshift(ipAnchor);
+      anchors = rest;
+    }
+  }
   const existing = new Set((opts.existing || []).map((h) => String(h.from || '')));
   const minCount = Number(opts.minCount || 1);
   const out = [];
   for (const cand of found) {
     if (existing.has(cand.token)) continue;
+    if (ipTok && cand.token === ipTok) continue; // 绝不建议把 IP 正名改成别的写法
     if (cand.count < minCount) continue;
     let best = null;
     for (const a of anchors) {
@@ -149,11 +202,15 @@ export function suggestCorrections(sentences = [], opts = {}) {
       const anchorTok = a.stem + a.suffix;
       const anchorRec = byToken.get(anchorTok) || a;
       const anchorCount = Number(anchorRec.count || 0);
-      if (anchorCount <= cand.count) continue; // 锚点必须明显更常见
+      const isIpAnchor = !!ipTok && anchorTok === ipTok;
+      const confusable = differsOnlyByConfusables(cand.stem, a.stem, conf);
+      // 旧规则要求"锚点必须更常见"；但 ASR 会把正名整场听错成同音姓氏（朱57 vs 祝12），
+      // IP 正名即便出现次数被反超，遇到同音姓氏仍以 IP 名为正名。
+      if (anchorCount <= cand.count && !(isIpAnchor && confusable)) continue;
       const dominance = anchorCount / (anchorCount + cand.count);
       let sim;
       let why;
-      if (differsOnlyByConfusables(cand.stem, a.stem, conf)) { sim = 0.92; why = '与正名只差同音混淆位'; }
+      if (confusable) { sim = 0.92; why = '与正名只差同音混淆位'; }
       else if (SURNAMES.has(cand.stem) && SURNAMES.has(a.stem)) { sim = 0.55; why = '另一个姓氏，可能是真人'; }
       else if (GENERIC.has(cand.stem) && cand.frameCount > 0) { sim = 0.62; why = '人称位置出现但不是姓氏，疑似听错'; }
       else if (cand.frameCount > 0) { sim = 0.5; why = '出现在必须是人名的语境里'; }
@@ -206,17 +263,34 @@ export function suggestCorrections(sentences = [], opts = {}) {
 /** 锚点：本场出现最多的称谓 + 记忆里的 IP 名 + 已有更正的目标词 */
 export function buildAnchors(found = [], { ipName, existing = [], topN = 2 } = {}) {
   const set = new Map();
-  for (const f of found.slice(0, topN)) set.set(f.token, { stem: f.stem, suffix: f.suffix, count: f.count, auto: true });
+  const byToken = new Map(found.map((f) => [f.token, f]));
   const addNamed = (name) => {
     for (const suf of SUFFIXES) {
       if (!String(name || '').endsWith(suf)) continue;
-      const stem = name.slice(0, -suf.length);
-      if (!stem || set.has(name)) continue;
-      set.set(name, { stem, suffix: suf, count: set.get(name)?.count || 0, auto: true });
+      const stem = String(name).slice(0, -suf.length);
+      if (!stem) continue;
+      const hit = byToken.get(name);
+      if (!set.has(name)) set.set(name, { stem, suffix: suf, count: hit ? hit.count : 0, auto: true });
+      else if (hit) set.get(name).count = hit.count;
     }
   };
+  /*
+   * 2026-12-30：IP 正名优先，且它覆盖的后缀不再收 ASR 高频变体当锚点。
+   * 338 实测「朱老师」57 次、「祝老师」12 次 —— 两者都进锚点时，
+   * 其它称谓会按次数投靠到错写「朱老师」那边。
+   */
   addNamed(ipName);
+  const covered = new Set([...set.values()].map((a) => a.suffix));
+  for (const f of found.slice(0, Math.max(topN, 3))) {
+    if (covered.has(f.suffix)) continue;
+    if (!set.has(f.token)) set.set(f.token, { stem: f.stem, suffix: f.suffix, count: f.count, auto: true });
+  }
   for (const h of existing) addNamed(h.to);
+  // 把 found 里的真实次数补回所有锚点（IP 名可能只在前 N 之外/靠后）
+  for (const [tok, a] of set) {
+    const hit = byToken.get(tok);
+    if (hit) a.count = hit.count;
+  }
   return [...set.values()];
 }
 

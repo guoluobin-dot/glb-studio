@@ -34,6 +34,9 @@ rem analysis failing with connection refused, and no obvious way to recover.
 rem So: bring the services up first, then decide about the window.
 
 set "OLLAMA_MODELS=%BASE%Ollama\models"
+rem Keep one model resident at a time: on an 8GB GPU a second resident model pushes the
+rem newly requested one onto CPU (qwen3.5-4b measured 60 tok/s alone vs 2-3 tok/s alongside gemma4-e4b).
+set "OLLAMA_MAX_LOADED_MODELS=1"
 set "GLB_BUNDLE_ROOT=%BASE%"
 
 rem BASE ends with a backslash. Handing "%BASE%" as an argv to node breaks under
@@ -98,27 +101,21 @@ rem The stale-worker cleanup below matters: Ollama leaves llama-server processes
 rem behind whenever a request is aborted (timeout / cancel / crash). A dozen of
 rem them eat the whole 8GB card, and every later inference then fails with
 rem "CUDA out of memory" while ollama health still reports OK.
-rem Kill stale llama-server workers unconditionally - no tasklist|find pre-check:
-rem pipes are a deadlock risk in this hidden console (see proxy-check comment).
-rem taskkill exits 0 when it killed something, 128 when there was nothing to kill.
-taskkill /f /im llama-server.exe >nul 2>&1
-if not errorlevel 1 (
-    echo       Cleaned stale model processes from previous run...
-    rem ping not timeout: hidden console has no stdin, timeout refuses to work
-    ping -n 3 127.0.0.1 >nul
+rem Kill stale llama-server workers - but NOT the one LocModel is serving on 8686:
+rem LocModel ships the same llama-server.exe name. Killing it silently kills the
+rem local LLM that Hermes now calls (OpenAI-compatible API on 8686).
+curl.exe -s --max-time 3 "http://127.0.0.1:8686/v1/models" >nul 2>&1
+if errorlevel 1 (
+    rem Do NOT taskkill all llama-server.exe: LocModel ships the same binary and may
+    rem still be loading its model on 8686. Only clean stale non-LocModel workers.
+    powershell -NoProfile -Command "$n=0; Get-CimInstance Win32_Process -Filter 'Name=''llama-server.exe''' | ForEach-Object { $c=[string]$_.CommandLine; if ($c -notmatch 'LocModelData' -and $c -notmatch '--port\s+8686') { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue; $n++ } }; if ($n -gt 0) { Write-Host ('      Cleaned stale model workers: ' + $n) }" >nul 2>&1
+) else (
+    echo       LocModel model server is running on 8686, keeping llama-server workers.
 )
 
-curl.exe -s --max-time 3 "http://127.0.0.1:11434/api/tags" >nul 2>&1
-if errorlevel 1 (
-    if exist "%BASE%Ollama\ollama.exe" (
-        echo       Starting Ollama runtime...
-        "%BASE%node\node.exe" "%BASE%run-hidden.js" "%BASE%Ollama" "%BASE%Ollama\ollama.exe" serve
-    ) else (
-        echo [WARN] Ollama not found at %BASE%Ollama\ollama.exe
-    )
-) else (
-    echo       Ollama already running.
-)
+rem 2026-12-30: local LLM is served by LocModel (OpenAI-compatible API on 8686) only.
+rem The bundled Ollama (11434) is no longer part of the pipeline -- do not start it.
+echo       Local LLM = LocModel on 8686 (start the model in LocModel app if needed); bundled Ollama is retired.
 
 rem The algorithm service needs to go through the local proxy to reach the cloud model.
 rem Without this switch Node's built-in fetch connects directly and every cloud

@@ -28,14 +28,20 @@ const store = new MemoryStore(cfg);
 
 const COL = '注入测试老师';
 
-/** 往 review_edits 塞 n 条 cut，模拟用户反复删掉某些开头 */
+/**
+ * 往 review_edits 塞 n 条 cut，模拟用户反复删掉某些开头。
+ * 2027-01-01：写入改为幂等去重后，完全相同的行会被跳过（同老师/同直播/同类型/同文字/同时间轴），
+ * 所以每句都带唯一序号 —— 它们是"起手式相同的 n 个不同句子"，而不是同一句被重复写 n 次。
+ */
+let seedSeq = 0;
 function seedCuts(n, opening = 'AA寒暄两句再开始ZZ') {
   for (let i = 0; i < n; i++) {
+    seedSeq++;
     store.db.prepare(
       `INSERT INTO review_edits (clip_project_id, live_video_id, collection, kind, segment_id, role,
                                  theme_name, text, char_from, char_to, start_ms, end_ms, score, reason, by, created_at)
        VALUES (NULL, NULL, ?, 'cut', NULL, 'hook', ?, ?, NULL, NULL, 0, 1000, 0.5, NULL, 'edited', datetime('now'))`
-    ).run(COL, `主题${i}`, opening);
+    ).run(COL, `主题${seedSeq}`, `${opening}·${seedSeq}`);
   }
 }
 

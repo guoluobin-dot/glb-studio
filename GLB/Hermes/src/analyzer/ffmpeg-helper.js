@@ -5,7 +5,7 @@
  */
 import { spawn } from 'child_process';
 import { existsSync, statSync } from 'fs';
-import { dirname, join } from 'path';
+import { basename, dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -41,16 +41,20 @@ export function escapeSubtitlesPath(p) {
 
 /**
  * drawtext 的 fontfile= 专用转义。
- * 不能直接复用 escapeSubtitlesPath：它会把 ':' 转成 '\:'，而 fontfile 的值是单引号包裹的
- * 字面量段，ffmpeg 在里面只认 \\ 和 \' 两个转义 —— "C:/Windows/Fonts/msyh.ttc" 会被写成
- * "C\:/Windows/Fonts/msyh.ttc"，字体打不开，封面和成片合成直接失败（而且会连试 3 个编码器
- * 各等满超时才回退，一次失败要 30 分钟）。
+ *
+ * 2026-12-31 实机定位：fontfile='C:/Windows/Fonts/msyhbd.ttc' 这种「单引号包着冒号」在
+ * ffmpeg 6.1 的 drawtext 选项解析里仍会被按 ':' 截断 —— fontfile 只拿到 "C"，后面的
+ * "/Windows/..." 被当成 text 覆盖掉，字体回退到 fontconfig 默认字体（中文缺字 → 豆腐块）。
+ * 必须把冒号本身转义成 '\:'（外面已有单引号包着）。实测 fontfile='C\:/Windows/...'
+ * 能被完整解析成 C:/Windows/Fonts/msyhbd.ttc。
+ * 反斜杠统一成正斜杠；单引号仍需转义。
  */
 export function escapeFilterPath(p) {
   return String(p || '')
     .replace(/\\/g, '/') // 反斜杠统一成正斜杠，顺带省掉转义
     .replace(/[\r\n\x00]/g, '')
-    .replace(/'/g, "\\'");
+    .replace(/'/g, "\\'")
+    .replace(/:/g, '\\:');
 }
 
 /**
@@ -409,11 +413,12 @@ export class FFmpegHelper {
     }
 
     /*
-     * 精确模式。
-     *
-     * `-ss` 放在 `-i` **之前**：ffmpeg 会跳到不晚于该时间的关键帧开始解码，
-     * 再靠解码丢弃前面的帧 —— 最终切点就是精确的，而且比放在 `-i` 之后快得多。
-     * （只有 `-c copy` 时这个技巧才不准，因为它不解码；这里正是要解码。）
+     * 2026-12-31 提速与音画同步：
+     *   1) 先走 NVENC（GPU 独立编码单元，不抢 CPU）preset p1，失败再回退 libx264 veryfast；
+     *   2) 音频必须 AAC 重编码（不能用 `-c:a copy`：输入 seek + 直通会留下约 1s 负 PTS 预卷，
+     *      拼接后每切一刀音频多约 1s，造成越播视频越快；实测 NVENC + AAC fast coder
+     *      140s 片段约 3~5s，换来成片音画对齐）；
+     *   3) 去掉 `-movflags +faststart`（切段只给内部拼接用，多一次全文件搬运纯浪费）。
      */
     const args = [
       '-ss', String(Math.max(0, startSec)),
@@ -421,26 +426,60 @@ export class FFmpegHelper {
       '-i', videoPath,
     ];
 
-    // 画质/体积平衡点：17 肉眼基本无损。preset veryfast 是速度与压缩率的折中，
-    // 慢一档（medium）画质好一点但耗时接近翻倍，对批量出片不划算。
-    args.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-pix_fmt', 'yuv420p');
-    args.push('-c:a', 'aac', '-b:a', '192k');
-    // 关键帧间隔压到 1 秒：万一后面还有别的地方要快速裁剪，别又被关键帧坑一次
-    args.push('-g', '30');
-
     // 淡入淡出：字级落刀最明显的听感问题就是"咔"。给首尾各一小段渐变能消掉大部分。
     // 默认关（0）—— 因为它会在头尾留下几帧画面略暗，正常剪辑不需要。
     const fadeMs = Math.max(0, Number(opts.fadeMs) || 0);
+    let audioFilter = 'aresample=async=1:first_pts=0';
     if (fadeMs > 0) {
       const fadeSec = (fadeMs / 1000).toFixed(3);
-      args.push('-vf', `afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${Math.max(0, durationSec - fadeMs / 1000).toFixed(3)}:d=${fadeSec}`);
-      args.push('-af', `afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${Math.max(0, durationSec - fadeMs / 1000).toFixed(3)}:d=${fadeSec}`);
+      const fadeOutAt = Math.max(0, durationSec - fadeMs / 1000).toFixed(3);
+      // 视频淡入淡出是 fade 滤镜，音频才是 afade —— 以前把 afade 塞进 -vf，
+      // 一旦真传 fadeMs 就会因「视频滤镜里找不到 afade」直接失败（选项等于白写）。
+      args.push('-vf', `fade=t=in:st=0:d=${fadeSec},fade=t=out:st=${fadeOutAt}:d=${fadeSec}`);
+      audioFilter += `,afade=t=in:st=0:d=${fadeSec},afade=t=out:st=${fadeOutAt}:d=${fadeSec}`;
     }
 
-    args.push('-movflags', '+faststart', '-y', outputPath);
+    const timeoutMs = Math.max(180000, Math.ceil(durationSec * 12000));
+    const signal = opts.signal ?? null;
+    const gop = ['-g', '30', '-y', outputPath];
 
-    // 重新编码慢，超时必须放宽：原来 copy 是秒级，现在一个 8 分钟成片可能要几分钟
-    await this.run(this.ffmpegPath, args, Math.max(600000, Math.ceil(durationSec * 120000)), opts.signal ?? null);
+    /*
+     * 2026-12-31 严重音画不同步修复：这里绝不能再 `-c:a copy`。
+     *
+     * `-ss` 放在 `-i` 前是输入 seek，视频重编码会从精确切点开始，但音频直通
+     * 只能从切点前的 AAC 包边界开始拷，ffmpeg 会把那段约 1 秒的预卷（pre-roll）
+     * 以负 PTS 写进 mp4，再靠 edit list 隐藏。单独播放切片看不出问题，
+     * 但 concat demuxer 的 `-c copy` 不认 edit list：每个切片那 1 秒预卷会被
+     * 带进粗剪，合成时音频按样本重排后每切一刀就比画面多约 1 秒 ——
+     * 播到后面视频越来越快/音画越来越不对，就是这条链路造成的。
+     *
+     * 改成音频统一用 AAC fast coder 重编码：ffmpeg 会真正按切点裁掉预卷，
+     * 输出时间轴干净（只有 AAC 编码器固有的 ~21ms priming，播放器按 edit list 处理）。
+     * 实测 140s 片段 NVENC + 音频重编码约 3~5 秒，换来成片音画对齐，必须保。
+     */
+    try {
+      await this.run(this.ffmpegPath, [
+        ...args,
+        '-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'hq', '-cq', '19',
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+        '-af', audioFilter,
+        ...gop,
+      ], timeoutMs, signal);
+      return outputPath;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      console.warn(`[FFmpegHelper] NVENC 切段失败，回退 libx264：${String(err.message || '').slice(0, 120)}`);
+    }
+
+    // ② CPU 回退：libx264 veryfast（音频同样重编码裁掉预卷）
+    await this.run(this.ffmpegPath, [
+      ...args,
+      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17', '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+      '-af', audioFilter,
+      ...gop,
+    ], timeoutMs, signal);
     return outputPath;
   }
 
@@ -478,6 +517,76 @@ export class FFmpegHelper {
    * @param {string[]} clipPaths - 按成片顺序排列的片段路径
    * @param {string} outputPath - 输出 roughcut 路径
    */
+  /** 读切片首个音频包的 PTS：负值过大 = 旧版 `-c:a copy` 留下的隐藏预卷 */
+  async _firstAudioPacketPts(clipPath) {
+    try {
+      const out = await this.run(this.ffprobePath, [
+        '-v', 'error', '-select_streams', 'a:0',
+        '-show_entries', 'packet=pts_time',
+        '-of', 'csv=p=0',
+        '-read_intervals', '%+#1',
+        clipPath
+      ], 30000);
+      const first = parseFloat(String(out || '').trim().split(',')[0]);
+      return Number.isFinite(first) ? first : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 安全重编码拼接（兜底）：逐段解码（尊重 edit list，丢掉旧切片隐藏的预卷），
+   * 再用 concat 滤镜把每段 PTS 归零后顺序拼接，音画同长同起点。
+   * 只在检测到旧切片预卷 / copy 拼接结果时间轴异常时走这里，正常新切片仍走秒级 `-c copy`。
+   */
+  async _concatReencode(clipPaths, outputPath, signal = null) {
+    const metas = [];
+    for (const p of clipPaths) metas.push(await this.getMetadata(p).catch(() => ({})));
+    const inputs = [];
+    const chains = [];
+    const labels = [];
+    for (let i = 0; i < clipPaths.length; i++) {
+      inputs.push('-i', clipPaths[i]);
+      const streams = Array.isArray(metas[i]?.streams) ? metas[i].streams : [];
+      const vs = streams.find((s) => s.codec_type === 'video');
+      const as = streams.find((s) => s.codec_type === 'audio');
+      if (!vs) throw new Error(`clip missing video stream: ${basename(clipPaths[i])}`);
+      chains.push(`[${i}:v]setpts=PTS-STARTPTS[v${i}]`);
+      if (as) {
+        chains.push(`[${i}:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a${i}]`);
+      } else {
+        const d = Math.max(0.05, Number(vs.duration) || Number(metas[i]?.format?.duration) || 0.05);
+        chains.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${d.toFixed(3)},asetpts=N/SR/TB[a${i}]`);
+      }
+      labels.push(`[v${i}][a${i}]`);
+    }
+    chains.push(`${labels.join('')}concat=n=${clipPaths.length}:v=1:a=1[vout][aout]`);
+    const timeoutMs = Math.max(300000, clipPaths.length * 120000);
+    const baseArgs = [
+      ...inputs,
+      '-filter_complex', chains.join(';'),
+      '-map', '[vout]', '-map', '[aout]',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac', '-aac_coder', 'fast', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+      '-movflags', '+faststart',
+      '-y', outputPath
+    ];
+    try {
+      await this.run(this.ffmpegPath, [
+        ...baseArgs,
+        '-c:v', 'h264_nvenc', '-preset', 'p1', '-tune', 'hq', '-cq', '19',
+      ], timeoutMs, signal);
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      console.warn(`[FFmpegHelper] 安全拼接 NVENC 失败，回退 libx264：${String(err.message || '').slice(0, 120)}`);
+      await this.run(this.ffmpegPath, [
+        ...baseArgs,
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '17',
+      ], timeoutMs, signal);
+    }
+    return outputPath;
+  }
+
   async concatCopy(clipPaths, outputPath) {
     if (!this.ffmpegPath) throw new Error('ffmpeg not found');
     if (!clipPaths.length) throw new Error('no clips to concat');
@@ -486,6 +595,16 @@ export class FFmpegHelper {
       copyFileSync(clipPaths[0], outputPath);
       return outputPath;
     }
+
+    // 旧切片（-c:a copy 产出）带约 1s 负 PTS 预卷，concat demuxer -c copy 会把它带进粗剪；
+    // 检测到就直接走安全重编码拼接，避免"每切一刀音频多 1 秒"的累积漂移。
+    const firstAudioPts = await Promise.all(clipPaths.map((p) => this._firstAudioPacketPts(p)));
+    const hasPreroll = firstAudioPts.some((t) => t !== null && t < -0.05);
+    if (hasPreroll) {
+      console.warn(`[FFmpegHelper] 检测到旧切片带音频预卷（首包 PTS: ${firstAudioPts.map((t) => (t === null ? 'n/a' : t.toFixed(3))).join(' / ')}s），改用安全重编码拼接`);
+      return await this._concatReencode(clipPaths, outputPath);
+    }
+
     const { writeFileSync } = await import('fs');
     // concat demuxer 要求单引号转义，中文路径用 -safe 0；换行/空字节必须先清掉，否则可注入新的 file 指令
     const listPath = outputPath + '.filelist.txt';
@@ -501,6 +620,26 @@ export class FFmpegHelper {
       ]);
     } finally {
       try { (await import('fs')).unlinkSync(listPath); } catch { /* ignore */ }
+    }
+
+    // 拼接后再量一次时间轴：起点/时长偏差过大就自动回退安全拼接（防止不同帧率/码流组合埋雷）
+    try {
+      const outMeta = await this.getMetadata(outputPath);
+      const streams = Array.isArray(outMeta?.streams) ? outMeta.streams : [];
+      const v = streams.find((s) => s.codec_type === 'video');
+      const a = streams.find((s) => s.codec_type === 'audio');
+      if (v && a) {
+        const vStart = Number(v.start_time) || 0;
+        const aStart = Number(a.start_time) || 0;
+        const vDur = Number(v.duration) || 0;
+        const aDur = Number(a.duration) || 0;
+        if (Math.abs(vStart - aStart) > 0.12 || Math.abs(vDur - aDur) > 0.25) {
+          console.warn(`[FFmpegHelper] 拼接结果时间轴异常（vStart=${vStart.toFixed(3)} aStart=${aStart.toFixed(3)} vDur=${vDur.toFixed(3)} aDur=${aDur.toFixed(3)}），改用安全重编码拼接`);
+          await this._concatReencode(clipPaths, outputPath);
+        }
+      }
+    } catch (err) {
+      console.warn(`[FFmpegHelper] 拼接结果时间轴校验失败（保留 copy 结果）: ${String(err.message || '').slice(0, 120)}`);
     }
     return outputPath;
   }
