@@ -179,3 +179,136 @@ test('成行规则只能有一套，裁剪分支必须走词级', () => {
     assert.ok(!/>\s*4000\b/.test(m), name + ' 不得自带第二套时长阈值');
   }
 });
+
+/*
+ * 2027-01-02：字幕断句重写（「文案断断续续、顺序跳脱」）。
+ * 实机症状：旧规则只数「满 14 字 / 满 4 秒」就切，不看标点 ——
+ * 「你只要没 / 有从低音去练起」「你会出现什 / 么问题？」；短行又被拉长到 600ms，
+ * 和下一行时间重叠，画面上并列两个字幕框。下面钉死新的成行规则。
+ */
+
+/** 逐字词槽：一个汉字一个词，标点并到前一个词尾（和实机 ASR 逐句稿一致） */
+function charWords(text, startSec = 0, unit = 0.16) {
+  const P = '，。！？、；：…,.!?;:';
+  const words = [];
+  let t = startSec;
+  for (const ch of text) {
+    const s = Math.round(t * 1000) / 1000;
+    const e = Math.round((t + unit) * 1000) / 1000;
+    if (P.includes(ch) && words.length) {
+      words[words.length - 1].text += ch;
+      words[words.length - 1].endSec = e;
+    } else {
+      words.push({ text: ch, startSec: s, endSec: e });
+    }
+    t += unit;
+  }
+  return { words, endSec: t };
+}
+
+function cueOf(text, startSec = 0, unit = 0.16) {
+  const { words, endSec } = charWords(text, startSec, unit);
+  return { start: Math.round(startSec * 1000), end: Math.round(endSec * 1000), text, words };
+}
+
+test('按标点成句：逗号短句并成一行，不跨句末标点，不互相重叠', async () => {
+  const text = '好，同学们，你记住，你只要没有从低音去练起，你的声带都没有被激活，你都没有热声，你直接去练中音和高音，你会出现什么问题？';
+  const cue = cueOf(text);
+  const seg = { startMs: 0, endMs: cue.end, _offsetMs: 0 };
+  const cap = {};
+  const gen = makeGen(cap);
+  await gen._generateJoinedSubtitle([seg], [cue], 'out.srt');
+
+  const rows = parseSrt(cap.srt);
+  assert.deepEqual(rows.map((r) => r.text), [
+    '好，同学们，你记住，',
+    '你只要没有从低音去练起，',
+    '你的声带都没有被激活，',
+    '你都没有热声，',
+    '你直接去练中音和高音，',
+    '你会出现什么问题？',
+  ]);
+  assert.equal(textOf(rows), text, '文案一个字都不能丢、顺序不能乱');
+  for (const r of rows) assert.ok(r.text.length <= 14, '字幕行过长：' + r.text);
+  for (let i = 1; i < rows.length; i++) {
+    assert.ok(rows[i].start >= rows[i - 1].end, '相邻字幕不许重叠：' + JSON.stringify([rows[i - 1], rows[i]]));
+  }
+});
+
+test('短行保底 600ms 时不得越过下一行起点（防并列双字幕）', async () => {
+  // 「嗯，」只占 400ms；后一句 13 字，2+13>14 合并不了，只能自己成一行
+  const cue = cueOf('嗯，你直接去练中音和高音然后呢？', 0, 0.2);
+  const seg = { startMs: 0, endMs: cue.end, _offsetMs: 0 };
+  const cap = {};
+  const gen = makeGen(cap);
+  await gen._generateJoinedSubtitle([seg], [cue], 'out.srt');
+
+  const rows = parseSrt(cap.srt);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].text, '嗯，');
+  assert.equal(rows[1].start, 400);
+  assert.ok(rows[0].end <= rows[1].start, '短行被拉长后压到了下一行：' + JSON.stringify(rows));
+  assert.ok(rows[0].end > rows[0].start, '短行不能变成 0 时长');
+  assert.equal(rows[1].text, '你直接去练中音和高音然后呢？');
+  assert.equal(textOf(rows), '嗯，你直接去练中音和高音然后呢？');
+});
+
+test('被句界劈开的词跨句合并回同一行', async () => {
+  // 实机逐句稿里两句交替：「你把我的直播间分」|「享给你的爱人，」
+  const a = cueOf('你把我的直播间分', 0);
+  const b = cueOf('享给你的爱人，', a.endSec);
+  const seg = { startMs: 0, endMs: b.end, _offsetMs: 0 };
+  const cap = {};
+  const gen = makeGen(cap);
+  await gen._generateJoinedSubtitle([seg], [a, b], 'out.srt');
+
+  const rows = parseSrt(cap.srt);
+  assert.deepEqual(rows.map((r) => r.text), ['你把我的直播间', '分享给你的爱人，']);
+  assert.equal(textOf(rows), '你把我的直播间分享给你的爱人，');
+  for (let i = 1; i < rows.length; i++) assert.ok(rows[i].start >= rows[i - 1].end, '相邻字幕不许重叠');
+});
+
+test('静音占位 <sil> 与孤立标点不进字幕', async () => {
+  const words = [
+    { text: '你', startSec: 0, endSec: 0.2 },
+    { text: '好', startSec: 0.2, endSec: 0.4 },
+    { text: '，', startSec: 0.4, endSec: 0.6 },
+    { text: '<sil>', startSec: 0.6, endSec: 1.5 },
+    { text: '我', startSec: 1.5, endSec: 1.7 },
+    { text: '们', startSec: 1.7, endSec: 1.9 },
+    { text: '走', startSec: 1.9, endSec: 2.1 },
+    { text: '吧', startSec: 2.1, endSec: 2.3 },
+    { text: '。', startSec: 2.3, endSec: 2.5 },
+  ];
+  const cue = { start: 0, end: 2500, text: '你好，<sil>我们走吧。', words };
+  const seg = { startMs: 0, endMs: 2500, _offsetMs: 0 };
+  const cap = {};
+  const gen = makeGen(cap);
+  await gen._generateJoinedSubtitle([seg], [cue], 'out.srt');
+
+  const rows = parseSrt(cap.srt);
+  assert.deepEqual(rows.map((r) => r.text), ['你好，我们走吧。']);
+});
+
+test('无标点长句：不把「从来没有」这类词拦腰截断', async () => {
+  if (typeof Intl === 'undefined' || typeof Intl.Segmenter !== 'function') return; // 没有 ICU 分词的运行环境只保证字数/时长
+  const text = '这就相当于是从来没有进行过声带的激活';
+  const cue = cueOf(text);
+  const seg = { startMs: 0, endMs: cue.end, _offsetMs: 0 };
+  const cap = {};
+  const gen = makeGen(cap);
+  await gen._generateJoinedSubtitle([seg], [cue], 'out.srt');
+
+  const rows = parseSrt(cap.srt);
+  assert.equal(textOf(rows), text, '文案一个字都不能丢、顺序不能乱');
+  assert.equal(rows.length, 2, '19 字无标点长句应均衡切成两行：' + JSON.stringify(rows.map((r) => r.text)));
+  for (const r of rows) {
+    assert.ok(r.text.length <= 14, '字幕行过长：' + r.text);
+    assert.ok(r.end - r.start <= 4600, '字幕行过长：' + JSON.stringify(r));
+  }
+  for (const r of rows) {
+    assert.ok(!/从来没$/.test(r.text), '在「从来没|有」中间断行：' + JSON.stringify(rows.map((x) => x.text)));
+    assert.ok(!/^有进行/.test(r.text), '在「从来没|有」中间断行：' + JSON.stringify(rows.map((x) => x.text)));
+  }
+  for (let i = 1; i < rows.length; i++) assert.ok(rows[i].start >= rows[i - 1].end, '相邻字幕不许重叠');
+});

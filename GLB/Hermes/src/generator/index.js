@@ -1156,9 +1156,28 @@ Generate 3 title options. Output as specified JSON.`;
 
       const cues = this._extractSegmentTranscript(transcript, segStartMs, segEndMs);
       if (!cuts) {
+        /*
+         * 2027-01-02：句界是 ASR/VAD 切的，常在词中间（「…直播间分」|「享给你的爱人，」）。
+         * 所以把同一段里前后紧挨着、都有词级时间的句子并成一条词流再成行，
+         * 被句界劈开的词才有机会回到同一行；没有词级时间的句子（云端稿/热词改过的）
+         * 仍走 _splitCueByWords 整句成行，中间的词流先断开，避免错位。
+         */
+        let pool = [];
+        const flushPool = () => {
+          if (!pool.length) return;
+          for (const row of this._groupWordRows(pool)) rows.push({ start: row.start + offset, end: row.end + offset, text: row.text });
+          pool = [];
+        };
         for (const t of cues) {
+          const ws = (Array.isArray(t.words) ? t.words : []).filter((w) => String(w.text || '').trim());
+          if (ws.length >= 2) {
+            for (const w of ws) pool.push(w);
+            continue;
+          }
+          flushPool();
           for (const row of this._splitCueByWords(t, offset, segStartMs, segEndMs)) rows.push(row);
         }
+        flushPool();
         continue;
       }
 
@@ -1246,8 +1265,19 @@ Generate 3 title options. Output as specified JSON.`;
         return true;
       });
     }
-    for (const r of cleaned) if (r.end - r.start < 600) r.end = r.start + 600;
+    /*
+     * 2027-01-02：短行保底 600ms，但绝不越过下一行的起点。
+     * 以前直接 r.end = r.start + 600，480ms 的短行被拉长后和下一行时间重叠，
+     * libass 同时渲染两条 → 画面上并列两个字幕框、文案像跳脱开。
+     * 顺手把真实重叠（上一行拖进下一行）也截到下一行起点。
+     */
     cleaned.sort((a, b) => a.start - b.start);
+    for (let i = 0; i < cleaned.length; i++) {
+      const r = cleaned[i];
+      const nextStart = i + 1 < cleaned.length ? cleaned[i + 1].start : Infinity;
+      if (r.end - r.start < 600) r.end = Math.min(r.start + 600, Math.max(r.end, nextStart));
+      if (nextStart > r.start && r.end > nextStart) r.end = nextStart;
+    }
     const srtLines = [];
     cleaned.forEach((r, i) => {
       srtLines.push(`${i + 1}`);
@@ -2491,28 +2521,167 @@ Generate 3 title options. Output as specified JSON.`;
   }
 
   /**
-   * 词级成行的唯一规则（2026-11-13 抽出）：≤14 字 / ≤4 秒 一条，
+   * 词级成行的唯一规则（2026-11-13 抽出；2027-01-02 重写为「按语义断句」）。
    * 时间取首词起点到末词终点。无裁剪与逐句裁剪两条路径共用，避免两套规则漂移。
    * 入参 words 需按时间升序，返回**源素材时间轴**上的短句。
+   *
+   * 老规则是纯贪心计字：满 14 字或超 4 秒就切，不看标点 —— 于是出现
+   * 「你只要没 / 有从低音去练起」「你会出现什 / 么问题？」这种断在词中间、
+   * 时间又短到和下一行重叠的碎行，看着跳脱。现在分三层：
+   *   1) 先把词槽按标点聚成语义小节（，、；：。！？…），标点跟着前一个词走；
+   *   2) 相邻小节在 ≤14 字、≤4 秒、且不跨句末标点（。！？…）的前提下合并成一行，
+   *      短句不再被拆散；
+   *   3) 无标点超长分句用动态规划切：行数尽量少、长短尽量匀，并偏好「的/了」之后、
+   *      「你/我/就/都/不/没…」之前、停顿之后这类语义断点，而不是数到第 14 个字下刀。
+   * 阈值全留在方法内部：两条调用路径共用这一套，不再有第二套。
    */
   _groupWordRows(words) {
-    const out = [];
-    let cur = null;
+    const MAXC = 14;        // 单行最多字数（含标点）
+    const MAXD = 4000;      // 单行最长时长（毫秒）
+    const TARGET = 8;       // 超长无标点分句的理想行长
+    const ROWPEN = 6;       // 每多切一行的代价，避免长句被切成细碎小条
+    const STRONG = '。！？!?…';             // 句末标点：到此收行，不再与后文合并
+    const BREAK = '，,、；;：:。！？!?…';    // 任意标点先切成语义小节
+    const PUNCT_ONLY = /^[，,、；;：:。！？!?…]+$/;
+    const TAIL_OK = '的了着过吗呢吧啊嘛呀';   // 这些字之后断开读着顺
+    const HEAD_OK = '你我他她它咱您这那谁什么怎为因所但可不然就都也还很更最太才只又再要会能在是有把被给让对跟和与而或如虽即从到向往用来去请其当每各某第好嗯啊哦哎';
+    const HEADS = ['所以', '因为', '但是', '然后', '如果', '不过', '其实', '就是', '比如', '或者', '而且', '并且', '那么', '这个', '那个', '什么', '怎么', '时候', '现在', '大家', '同学', '我们', '你们', '他们', '直接', '一定'];
+
+    // 词槽归一化。静音占位 <sil> 不是人说的话：丢掉，否则一行里凭空多个 <sil>；
+    // 单独成词的标点并回前一个词，免得出现一行只有「，」。
+    const toks = [];
     for (const w of words) {
+      const wt = String(w.text || '').trim();
+      if (!wt || /^<[^>]*>$/.test(wt)) continue;
       const ws = Math.round((Number(w.startSec) || 0) * 1000);
       const we = Math.round((Number(w.endSec) || 0) * 1000);
-      const wt = String(w.text || '').trim();
-      if (!wt) continue;
-      if (!cur || we - cur.start > 4000 || (cur.text.length + wt.length) > 14) {
-        if (cur) out.push(cur);
-        cur = { start: ws, end: Math.max(we, ws + 400), text: wt };
-      } else {
-        cur.text += wt;
-        cur.end = Math.max(cur.end, we);
+      if (toks.length && PUNCT_ONLY.test(wt)) {
+        const prev = toks[toks.length - 1];
+        prev.text += wt;
+        prev.end = Math.max(prev.end, we, ws + 40);
+        continue;
+      }
+      toks.push({ text: wt, start: ws, end: Math.max(we, ws + 40) });
+    }
+    if (!toks.length) return [];
+
+    // 1) 按标点聚成语义小节
+    const clauses = [];
+    let cl = null;
+    for (const tk of toks) {
+      if (!cl) cl = { toks: [], text: '', start: tk.start, end: tk.end, strong: false };
+      cl.toks.push(tk);
+      cl.text += tk.text;
+      cl.end = Math.max(cl.end, tk.end);
+      const last = tk.text[tk.text.length - 1];
+      if (BREAK.includes(last)) {
+        cl.strong = STRONG.includes(last);
+        clauses.push(cl);
+        cl = null;
       }
     }
-    if (cur) out.push(cur);
-    return out;
+    if (cl) clauses.push(cl);
+
+    // 3) 无标点超长分句：动态规划平衡切分
+    const splitClause = (list) => {
+      const n = list.length;
+      const pref = [0];
+      for (let k = 0; k < n; k++) pref.push(pref[k] + list[k].text.length);
+      // 行首断点得分：越像「一句说完了、要起新话题」分越高
+      const bonus = new Array(n + 1).fill(0);
+      for (let j = 1; j < n; j++) {
+        const prev = list[j - 1];
+        const cur = list[j];
+        let sc = 0;
+        if (TAIL_OK.includes(prev.text[prev.text.length - 1])) sc += 2;
+        if (HEAD_OK.includes(cur.text[0])) sc += 2;
+        if (HEADS.some((h) => cur.text.startsWith(h))) sc += 2;
+        if (HEADS.some((h) => prev.text.endsWith(h))) sc += 1;
+        const gap = cur.start - prev.end;
+        if (gap >= 300) sc += 3;
+        else if (gap >= 120) sc += 2;
+        bonus[j] = sc;
+      }
+      /*
+       * 词槽是逐字的，光靠位置看不出「什么时|候」「从来没|有」是拦腰截断。
+       * 借运行环境自带的 Intl.Segmenter 中文分词（Node 全量 ICU，零依赖）把
+       * 「落在词中间」的断点重罚：–12 分。拿不到分词能力就跳过，只用位置打分。
+       */
+      try {
+        if (typeof Intl !== 'undefined' && typeof Intl.Segmenter === 'function') {
+          const full = list.map((t) => t.text).join('');
+          const inner = new Set();
+          const seg = new Intl.Segmenter('zh-CN', { granularity: 'word' });
+          for (const s of seg.segment(full)) {
+            if (!s.isWordLike) continue;
+            for (let k = 1; k < s.segment.length; k++) inner.add(s.index + k);
+          }
+          for (let j = 1; j < n; j++) {
+            if (inner.has(pref[j])) bonus[j] -= 12;
+          }
+        }
+      } catch (e) { /* 分词不可用：不影响成行 */ }
+      const INF = 1e15;
+      const dp = new Array(n + 1).fill(INF);
+      const from = new Array(n + 1).fill(-1);
+      dp[0] = 0;
+      for (let i = 1; i <= n; i++) {
+        // j 从小到大：同分时让最后一行取长的那半（15 字切 7+8 而不是 8+7，少把词拦腰截断）
+        for (let j = 0; j < i; j++) {
+          const len = pref[i] - pref[j];
+          const dur = list[i - 1].end - list[j].start;
+          // 超限只在「一个词就超」时放行，宁可一行长一点也不能把词丢掉
+          if (i - j > 1 && (len > MAXC || dur > MAXD)) continue;
+          if (dp[j] >= INF) continue;
+          const d = len - TARGET;
+          let cost = dp[j] + d * d + ROWPEN - (j > 0 ? bonus[j] : 0);
+          if (j > 0 && len <= 2) cost += 25;   // 孤零零 1~2 个字的小尾巴
+          if (cost < dp[i]) {
+            dp[i] = cost;
+            from[i] = j;
+          }
+        }
+      }
+      const out = [];
+      let i = n;
+      while (i > 0) {
+        const j = from[i] >= 0 ? from[i] : i - 1;
+        out.unshift({
+          start: list[j].start,
+          end: list[i - 1].end,
+          text: list.slice(j, i).map((t) => t.text).join(''),
+        });
+        i = j;
+      }
+      return out;
+    };
+
+    // 2) 小节 → 行：短小节合并，超长小节平衡切
+    const rows = [];
+    let row = null;
+    const flush = () => {
+      if (row) rows.push({ start: row.start, end: row.end, text: row.text });
+      row = null;
+    };
+    for (const c of clauses) {
+      if (c.toks.length > 1 && (c.text.length > MAXC || c.end - c.start > MAXD)) {
+        flush();
+        for (const seg of splitClause(c.toks)) rows.push(seg);
+        continue;
+      }
+      if (row && !row.strong && row.text.length + c.text.length <= MAXC && c.end - row.start <= MAXD) {
+        row.text += c.text;
+        row.end = Math.max(row.end, c.end);
+        row.strong = c.strong;
+        if (row.strong) flush();
+        continue;
+      }
+      flush();
+      row = { start: c.start, end: c.end, text: c.text, strong: c.strong };
+      if (row.strong) flush();
+    }
+    flush();
+    return rows;
   }
 
   /**
