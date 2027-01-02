@@ -104,13 +104,44 @@ const OP_SENTENCE_EXTRA = ['进直播间', '欢迎来到直播间', '欢迎新�
  * 文件缺失/写坏都必须**退回内置默认**，不能让粗剪整个挂掉 ——
  * 这条链路是出片的必经步骤。
  */
+/**
+ * 口水词（嗯/啊/哦/呃…）剔除 —— 默认口径。
+ *
+ * 思路（人话版见 docs/粗剪经验-口水词与呼吸感.md，规则也在 data/clip-rules.json 的 filler 里）：
+ *   ① 只切"独立成词"的单个语气字，而且要短（≤maxFillerMs、不快过周边语速的 maxRate 倍）。
+ *      拖长的、唱的、笑的，一律不碰 —— 声乐直播间里「啊/哦/呜」常常是示范音本身。
+ *      （试过"紧挨长音的语气词也不剪"，但长音字常把句尾停顿算进时长，误保护太多，放弃。）
+ *   ② 带问号/感叹号的语气词（"什么呀？""啊！"）是句子的一部分，不剪。
+ *   ③ 同字连串（"嗯嗯""哈哈哈哈"）：带保护的整串留；短促连说只留第一个（应答的语气还在）。
+ *   ④ 呼吸感：柔和的语气词（啊/哦/哎/唉/诶…）每 keepOneEveryMs 至少留一处，不把话说成机关枪。
+ *      纯粹的迟疑词（嗯/呃/额/唔）不占呼吸名额，见到就剪（除非被①②③保护）。
+ *   ⑤ 一段里最多剪掉 maxRemoveRatio 的语音时长；剪完不够 minKeepAfterMs 就整段不剪（退回原样，不丢段）。
+ */
+const DEFAULT_FILLER_RULES = {
+  enabled: true,
+  hesitation: ['嗯', '呃', '额', '唔', '呣'],
+  interjection: ['啊', '哦', '噢', '喔', '哎', '唉', '诶', '呀', '呐'],
+  keepAlways: ['哈', '嘿', '哼', '嚯', '哇', '哟', '嘛', '啦', '吧', '呢', '吗', '呗', '咯', '喽'],
+  maxFillerMs: 520,
+  maxRate: 3.0,
+  minFillerMs: 70,
+  padMs: 40,
+  keepOneEveryMs: 20000,
+  maxRemoveRatio: 0.12,
+  minKeepAfterMs: 6000
+};
+
+/** 逐字稿词槽里的标点/空白：剥掉后剩下的才算"字"（"啊，" → "啊"） */
+const FILLER_PUNCT_RE = /[，。！？、；：…,.!?;:—\-~～“”"'‘’（）()《》【】\[\]\s]/g;
+
 const DEFAULT_CLIP_RULES = {
   enabled: true,
   dropPhrases: [...OP_HARD, ...OP_SENTENCE_EXTRA],
   greetingPatterns: [],
   keepPhrases: OP_KEEP,
   requireNoTeachingSignalForGreeting: true,
-  minKeepAfterCutMs: 8000
+  minKeepAfterCutMs: 8000,
+  filler: { ...DEFAULT_FILLER_RULES }
 };
 
 let _clipRulesCache = null;
@@ -142,6 +173,26 @@ function loadClipRules() {
         r.requireNoTeachingSignalForGreeting = raw.requireNoTeachingSignalForGreeting;
       }
       if (Number(raw.minKeepAfterCutMs) > 0) r.minKeepAfterCutMs = Number(raw.minKeepAfterCutMs);
+      /*
+       * 口水词规则：词表取并集（内置兜底 + 文件里加的），数值项在文件里给了合法值就覆盖。
+       * 文件里没有 filler 这一段时保持内置默认，老规则文件不用改也能用。
+       */
+      const rf = raw.filler && typeof raw.filler === 'object' ? raw.filler : null;
+      if (rf) {
+        const fl = { ...r.filler };
+        if (typeof rf.enabled === 'boolean') fl.enabled = rf.enabled;
+        for (const k of ['hesitation', 'interjection', 'keepAlways']) {
+          const add = str(rf[k]);
+          if (add && add.length) fl[k] = [...new Set([...fl[k], ...add])];
+        }
+        for (const k of Object.keys(DEFAULT_FILLER_RULES)) {
+          if (typeof DEFAULT_FILLER_RULES[k] !== 'number') continue;
+          if (rf[k] === undefined || rf[k] === null || rf[k] === '') continue;
+          const v = Number(rf[k]);
+          if (Number.isFinite(v) && v >= 0) fl[k] = v;
+        }
+        r.filler = fl;
+      }
     }
   } catch (err) {
     console.warn(`[Clipper] clip-rules.json 读取失败，用内置默认规则：${err.message}`);
@@ -344,6 +395,11 @@ export class Clipper {
           console.log(`[Clipper] 多版本时长裁剪 ${dur.label}(${dur.target}s)：${before} 段 → ${selected.length} 段`);
         }
       }
+
+      // 2027-01-02：口水词剔除（嗯/啊/哦…）。桌面端出片时把带词级时间戳的逐句稿一起传来，
+      // 这里按"保留呼吸感"的口径把纯语气词从每段里抠掉，结果直接写进 seg.cuts ——
+      // 粗剪切片、粗剪成片、成片字幕就都跟着少这几个字。没有逐句稿（旧调用方）就跳过。
+      this._applyFillerCuts(selected, opts.transcript, '勾选片');
 
       const draftDir = join(this.config.output?.draftDir || '', `project_pending`);
       mkdirSync(draftDir, { recursive: true });
@@ -625,6 +681,10 @@ export class Clipper {
     // 以前没有任何一道关卡住总时长。这里在保留顺序的前提下增删，让成片落进目标区间。
     this._trimToTargetDuration(selectedSegments, duration, { forcedHookId: forcedSegId, pool: scoredSegments });
 
+    // 2027-01-02：口水词剔除（同手动勾选路径）。自动选段这条路只有调用方带了逐句稿（opts.transcript）
+    // 才有词级时间可用；后台调度器没带就静默跳过，不影响出粗剪。
+    this._applyFillerCuts(selectedSegments, opts.transcript, '自动选段');
+
     // Extract hooks for each selected segment (待分类兜底段直接给中值：它的摘要是90s拼接，LLM打分纯噪音还烧10次调用)
     const hookResults = [];
     for (const seg of selectedSegments) {
@@ -673,7 +733,11 @@ export class Clipper {
     // 而 totalDurationMs 只在 clip() 内部声明过。所以**自动选段这条路 100% 抛
     // ReferenceError**，POST /pipeline/clip 直接 500，调度器的自动粗剪静默失败
     // （只在服务器日志里留一行，界面上看不出任何异常）。
-    const totalDuration = selectedSegments.reduce((sum, s) => sum + (s.duration_ms || (s.end_ms - s.start_ms)), 0);
+    // 2027-01-02：带 cuts 的段（逐句剔除/口水词剔除后）按子区间求和，不能再用整段时长。
+    const totalDuration = selectedSegments.reduce((sum, s) => {
+      if (Array.isArray(s.cuts) && s.cuts.length) return sum + s.cuts.reduce((a, c) => a + Math.max(0, Number(c.en) - Number(c.st)), 0);
+      return sum + (s.duration_ms || ((s.end_ms ?? s.endMs) - (s.start_ms ?? s.startMs)));
+    }, 0);
 
     // Create clip project
     // 2026-09-24：建项目 / 建待确认问题 / 更新 clipCount 原来是三次独立提交，
@@ -1304,12 +1368,15 @@ ${hardRules.join('\n')}
     // 2026-12-30：再注入《历史爆款风格手册》——本地模型通读全部已发布爆款后提炼的选材规律
     const styleBlock = styleGuidePrompt(this.store, { maxChars: 1000 });
     const exemplarBlock = styleExemplarsPrompt(this.store, {});
+    // 2027-01-02：口播剪辑口径（口水词与呼吸感）——和 clip-rules.json 的 filler 同源，模型选段时就知道
+    // "哪些语气词是口水、哪些是必须留的示范音/语气，为什么还要留呼吸感"，不再只靠后处理硬剪。
+    const fillerBlock = this._fillerPrincipleBlock();
 
     const userPrompt = `从下面这场直播的候选分段里（已按综合分/教学密度/主题多样性预筛），挑出最能组合成爆款短片的段。
 
 【本主播历史爆款结构标准（由记忆库爆款学习提炼，必须遵守）】
 ${standardBlock}
-${styleBlock ? `\n${styleBlock}\n` : ''}${exemplarBlock ? `\n${exemplarBlock}\n` : ''}
+${styleBlock ? `\n${styleBlock}\n` : ''}${exemplarBlock ? `\n${exemplarBlock}\n` : ''}${fillerBlock ? `\n【${fillerBlock}】\n` : ''}
 【每段 teaching 字段怎么读】0~1，由该段逐字稿里的确定性信号算出（现场示范指令、纠错对比、逐字拆解、声乐术语、跟练步骤的出现密度），不是让你猜的。
 teaching≥0.5 且标【高教学密度】= 实操密度高的候选，优先选；标【教学稀薄/慎选】的段基本是闲聊或纯运营，除非钩子极强否则不要。
 
@@ -1478,6 +1545,24 @@ ${fmt(st.teaching_signals)}
   }
 
   /**
+   * 粗剪的「口水词与呼吸感」口径 —— 给本地模型看的选段心法，由 clip-rules.json 的 filler 生成。
+   * 具体剔除由 _planFillerCuts 确定性完成（不靠模型逐词猜）；这里让模型选段时懂得：
+   * 什么是废话语气词、什么是必须留的语气/示范音、为什么还要留一点呼吸感。
+   */
+  _fillerPrincipleBlock() {
+    const F = { ...DEFAULT_FILLER_RULES, ...(loadClipRules().filler || {}) };
+    if (F.enabled === false) return '';
+    const soft = (F.interjection || []).join('、');
+    const hard = (F.hesitation || []).join('、');
+    const keep = (F.keepAlways || []).join('、');
+    const every = Number(F.keepOneEveryMs) > 0 ? `每 ${Math.round(Number(F.keepOneEveryMs) / 1000)} 秒左右留一处当"呼吸"` : '可以全部剪掉';
+    return `口播剪辑口径（口水词与呼吸感）：
+- 纯迟疑词（${hard}）是口水，听到就剪；柔和语气词（${soft}）附在句首/句尾时多数也剪，但${every}——不把话剪成机关枪，要留人气。
+- 必须留：带问号/感叹号的语气词（"什么呀？""啊！"）、拖长≥${F.maxFillerMs}毫秒的（多半是示范音/唱音/笑声）、连串同字（"嗯嗯""哈哈哈哈"）、句尾表语气的${keep}——这些是语法和情绪，不是口水。
+- 声乐直播间里"啊/哦/呜"经常是练声示范音本身。选段时优先整段意思连贯、示范完整的段落，不要为了避开语气词去拆散"示范→纠错→再示范"的连续教学。`;
+  }
+
+  /**
    * 逐句剔除运营话术，规划这段该保留哪些时间区间。
    *
    * 与旧实现的两点不同：
@@ -1600,6 +1685,255 @@ ${fmt(st.teaching_signals)}
     const t = String(text || '');
     if (!t) return false;
     return TEACHING_SIGNALS.some((s) => s.re.test(t));
+  }
+
+  /* ───────────────────── 口水词剔除（2027-01-02） ───────────────────── */
+
+  /**
+   * 把逐句稿摊平成逐字词槽（毫秒时间）。
+   * 只认带词级时间的稿子（桌面端随出片请求传上来的 transcript.segments[].words）；
+   * 没有词级时间（旧 asr 缓存、纯文本稿）就返回空数组 —— 宁可不动，也不靠猜时间乱剪。
+   */
+  _fillerTokens(transcript) {
+    const segs = Array.isArray(transcript) ? transcript : (transcript?.segments || []);
+    const out = [];
+    for (const s of segs) {
+      for (const w of (Array.isArray(s?.words) ? s.words : [])) {
+        const text = String(w?.text ?? '');
+        if (!text.trim()) continue;
+        const st = Math.round(Number(w.startSec ?? w.start ?? 0) * 1000);
+        const en = Math.round(Number(w.endSec ?? w.end ?? 0) * 1000);
+        if (!(en > st)) continue;
+        const sil = /^<[^>]*>$/.test(text.trim());
+        out.push({ st, en, dur: en - st, text, core: text.replace(FILLER_PUNCT_RE, ''), sil });
+      }
+    }
+    out.sort((a, b) => a.st - b.st || a.en - b.en);
+    return out;
+  }
+
+  /**
+   * 在给定的保留区间里挑出口水词，规划"再抠掉哪些小段"。
+   *
+   * @param {object|Array} transcript 桌面端逐句稿 { segments:[{words:[{text,startSec,endSec}]}] }
+   * @param {Array<{st:number,en:number}>} ranges 这段当前要保留的区间（无 cuts 时就是整段）
+   * @returns {null|{cuts:Array<{st:number,en:number}>, removed:Array, removedMs:number, keptMs:number, keptSoft:Array}}
+   *          没有可剪的 / 剪完太短 → null（调用方保持原区间不动；不因口水词把整段判死）
+   */
+  _planFillerCuts(transcript, ranges, opts = {}) {
+    const F = { ...DEFAULT_FILLER_RULES, ...(loadClipRules().filler || {}), ...(opts.filler || {}) };
+    if (F.enabled === false) return null;
+    const tokens = this._fillerTokens(transcript);
+    if (!tokens.length) return null;
+    const inRanges = (Array.isArray(ranges) ? ranges : [])
+      .map((r) => ({ st: Number(r.st ?? r.startMs ?? r.start_ms ?? 0), en: Number(r.en ?? r.endMs ?? r.end_ms ?? 0) }))
+      .filter((r) => r.en > r.st);
+    if (!inRanges.length) return null;
+    const totalMs = inRanges.reduce((a, r) => a + (r.en - r.st), 0);
+    const inRange = (t) => inRanges.some((r) => t.st >= r.st - 40 && t.en <= r.en + 40 && t.en > r.st + 20 && t.st < r.en - 20);
+
+    const hesitation = new Set(F.hesitation || []);
+    const interjection = new Set(F.interjection || []);
+    const keepAlways = new Set(F.keepAlways || []);
+    const isCand = (t) => !t.sil && t.core.length === 1 && !keepAlways.has(t.core)
+      && (interjection.has(t.core) || hesitation.has(t.core));
+    const idxs = [];
+    for (let i = 0; i < tokens.length; i++) if (isCand(tokens[i]) && inRange(tokens[i])) idxs.push(i);
+    if (!idxs.length) return null;
+
+    // 周边语速：前后各取至多 6 个普通字的时长中位数（排除语气词、<sil>、超长拖音）；样本不足 4 个就不判
+    const localMedian = (i) => {
+      const ds = [];
+      for (let k = i - 1; k >= 0 && ds.length < 6; k--) {
+        const t = tokens[k];
+        if (t.sil || !t.core || isCand(t) || t.dur > 1500) continue;
+        ds.push(t.dur);
+      }
+      for (let k = i + 1; k < tokens.length && ds.length < 12; k++) {
+        const t = tokens[k];
+        if (t.sil || !t.core || isCand(t) || t.dur > 1500) continue;
+        ds.push(t.dur);
+      }
+      if (ds.length < 4) return null;
+      ds.sort((a, b) => a - b);
+      return ds[Math.floor(ds.length / 2)];
+    };
+
+    const state = new Map(); // token 下标 → { decision:'keep'|'remove', reason }
+    const keep = (i, reason) => state.set(i, { decision: 'keep', reason });
+    const drop = (i) => state.set(i, { decision: 'remove' });
+
+    // ① 逐个看能不能剪 —— 拖长/示范/疑问感叹/太短，都不动
+    for (const i of idxs) {
+      const t = tokens[i];
+      if (t.dur > F.maxFillerMs) { keep(i, '拖长'); continue; }
+      if (t.dur < F.minFillerMs) { keep(i, '太短'); continue; }
+      if (/[？?！!]/.test(t.text)) { keep(i, '疑问感叹'); continue; }
+      const med = localMedian(i);
+      if (med && t.dur > med * F.maxRate) { keep(i, '拖长'); continue; }
+    }
+
+    // ② 同字连串：串里有被保护的（多半是笑/唱/长应答）整串留；短促连说只留第一个
+    for (let k = 0; k < idxs.length; k++) {
+      if (k > 0 && tokens[idxs[k]].core === tokens[idxs[k - 1]].core && tokens[idxs[k]].st - tokens[idxs[k - 1]].en <= 150) continue;
+      let j = k + 1;
+      while (j < idxs.length && tokens[idxs[j]].core === tokens[idxs[k]].core && tokens[idxs[j]].st - tokens[idxs[j - 1]].en <= 150) j++;
+      const run = idxs.slice(k, j);
+      if (run.length < 2) { k = j - 1; continue; }
+      if (run.some((x) => state.get(x)?.decision === 'keep')) {
+        for (const x of run) if (state.get(x)?.decision !== 'keep') keep(x, '连串');
+      } else {
+        keep(run[0], '连串-留首个');
+        for (const x of run.slice(1)) drop(x);
+      }
+      k = j - 1;
+    }
+
+    // ③ 按时间顺序分配呼吸名额和剔除比例：柔和的语气词每 keepOneEveryMs 至少留一处
+    const removed = [];
+    const keptSoft = [];
+    let lastSoftAt = -Infinity;
+    const budget = totalMs * (Number(F.maxRemoveRatio) >= 0 ? Number(F.maxRemoveRatio) : 0);
+    let used = 0;
+    for (const i of idxs) {
+      const t = tokens[i];
+      const soft = interjection.has(t.core);
+      if (state.get(i)?.decision === 'keep') { if (soft) lastSoftAt = t.st; continue; }
+      if (soft && F.keepOneEveryMs > 0 && t.st - lastSoftAt >= F.keepOneEveryMs) {
+        keep(i, '呼吸');
+        keptSoft.push({ t: t.st, text: t.text });
+        lastSoftAt = t.st;
+        continue;
+      }
+      if (used + t.dur > budget) { keep(i, '比例上限'); continue; }
+      used += t.dur;
+      drop(i);
+      removed.push({ t: t.st, ms: t.dur, text: t.text, core: t.core });
+    }
+    if (!removed.length) return null;
+
+    // ④ 把要剪的词落到时间轴：两侧只吃空隙里的 padMs，绝不啃到相邻的字；碎片里没有真字就不要
+    const keptToks = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t.sil || !t.core) continue;
+      if (state.get(i)?.decision === 'remove') continue;
+      keptToks.push(t);
+    }
+    const fragHasSpeech = (a, b) => {
+      for (const t of keptToks) {
+        if (t.st >= b) break;
+        if (t.en <= a) continue;
+        if (Math.min(t.en, b) - Math.max(t.st, a) >= 25) return true;
+      }
+      return false;
+    };
+    const cutsOut = [];
+    for (const r of inRanges) {
+      const inR = [];
+      for (let i = 0; i < tokens.length; i++) {
+        const t = tokens[i];
+        if (t.en <= r.st) continue;
+        if (t.st >= r.en) break;
+        if (t.st >= r.st - 40 && t.en <= r.en + 40) inR.push(i);
+      }
+      const regions = [];
+      for (let k = 0; k < inR.length; k++) {
+        if (state.get(inR[k])?.decision !== 'remove') continue;
+        let j = k;
+        while (j + 1 < inR.length && state.get(inR[j + 1])?.decision === 'remove'
+          && tokens[inR[j + 1]].st - tokens[inR[j]].en <= 600) j++;
+        const first = tokens[inR[k]];
+        const last = tokens[inR[j]];
+        const prev = k > 0 ? tokens[inR[k - 1]] : null;
+        const next = j + 1 < inR.length ? tokens[inR[j + 1]] : null;
+        let cs = Math.max(r.st, first.st - F.padMs);
+        let ce = Math.min(r.en, last.en + F.padMs);
+        if (prev) cs = Math.max(cs, prev.en);
+        if (next) ce = Math.min(ce, next.st);
+        if (ce > cs) regions.push({ st: Math.round(cs), en: Math.round(ce) });
+        k = j;
+      }
+      if (!regions.length) { cutsOut.push({ st: Math.round(r.st), en: Math.round(r.en) }); continue; }
+      regions.sort((a, b) => a.st - b.st);
+      let cur = r.st;
+      const frags = [];
+      for (const c of regions) {
+        if (c.st > cur) frags.push({ st: cur, en: c.st });
+        cur = Math.max(cur, c.en);
+      }
+      if (cur < r.en) frags.push({ st: cur, en: r.en });
+      for (const fr of frags) {
+        if (fr.en - fr.st < 40) continue;
+        if (!fragHasSpeech(fr.st, fr.en)) continue;
+        cutsOut.push({ st: Math.round(fr.st), en: Math.round(fr.en) });
+      }
+    }
+    cutsOut.sort((a, b) => a.st - b.st);
+    const merged = [];
+    for (const c of cutsOut) {
+      const last = merged[merged.length - 1];
+      if (last && c.st - last.en < 30 && c.st >= last.en - 1) last.en = Math.max(last.en, c.en);
+      else merged.push({ ...c });
+    }
+    const keptMs = merged.reduce((a, c) => a + (c.en - c.st), 0);
+    if (!merged.length || keptMs < F.minKeepAfterMs) return null;
+    return {
+      cuts: merged,
+      removed,
+      removedMs: removed.reduce((a, x) => a + x.ms, 0),
+      keptMs,
+      keptSoft,
+      // 每个候选的判定结果（排查"为什么这个词没剪"用）
+      decisions: idxs.map((i) => ({ t: tokens[i].st, ms: tokens[i].dur, text: tokens[i].text, ...(state.get(i) || {}) })),
+      lenBefore: totalMs,
+      lenAfter: keptMs
+    };
+  }
+
+  /**
+   * 对选中的段逐段做口水词剔除：有新 cuts 就替换 seg.cuts，没有就原样不动。
+   * 提示词之外的第二道保险 —— 选段模型看的是摘要，不会知道哪儿有"嗯、啊"，这一步拿词级时间戳确定性处理。
+   *
+   * @param {Array<object>} selectedSegments createProject 里正在整理的段（startMs/start_ms 两种字段都认）
+   * @param {object} transcript 逐句稿（带 words）
+   * @param {string} [tag] 日志前缀
+   */
+  _applyFillerCuts(selectedSegments, transcript, tag = '') {
+    const F = { ...DEFAULT_FILLER_RULES, ...(loadClipRules().filler || {}) };
+    if (F.enabled === false) return null;
+    if (!transcript || !Array.isArray(selectedSegments) || !selectedSegments.length) return null;
+    let segs = 0;
+    let count = 0;
+    let removedMs = 0;
+    let breathe = 0;
+    let savedMs = 0;
+    let keptSamples = [];
+    try {
+      for (const seg of selectedSegments) {
+        const segSt = Number(seg.startMs ?? seg.start_ms ?? 0);
+        const segEn = Number(seg.endMs ?? seg.end_ms ?? 0);
+        if (!(segEn > segSt)) continue;
+        const ranges = Array.isArray(seg.cuts) && seg.cuts.length
+          ? seg.cuts.map((c) => ({ st: Number(c.st), en: Number(c.en) }))
+          : [{ st: segSt, en: segEn }];
+        const plan = this._planFillerCuts(transcript, ranges);
+        if (!plan) continue;
+        seg.cuts = plan.cuts;
+        segs++;
+        count += plan.removed.length;
+        removedMs += plan.removedMs;
+        breathe += plan.keptSoft.length;
+        savedMs += Math.max(0, Number(plan.lenBefore) - Number(plan.lenAfter));
+        keptSamples = keptSamples.concat(plan.keptSoft.map((k) => k.text));
+      }
+    } catch (err) {
+      console.warn(`[Clipper] 口水词剔除失败（不阻塞）:`, err.message);
+      return null;
+    }
+    if (!count) return null;
+    console.log(`[Clipper] ${tag}口水词剔除：${segs} 段共剔除 ${count} 处（约 ${(removedMs / 1000).toFixed(1)}s，粗剪缩短 ${(savedMs / 1000).toFixed(1)}s），保留呼吸 ${breathe} 处${keptSamples.length ? '（' + keptSamples.slice(0, 8).join(' / ') + '）' : ''}`);
+    return { segs, count, removedMs, breathe, savedMs };
   }
 
   /**

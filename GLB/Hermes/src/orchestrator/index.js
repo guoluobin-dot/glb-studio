@@ -2113,6 +2113,9 @@ export class Orchestrator {
             // 绝不能再插一段未勾选的全场开头 —— 之前透传了界面默认的 viralOpening=true，
             // 导致成片比用户勾选的粗剪多出 15~60 秒无关片段（用户反馈「输出完全不是挑好的粗剪」）。
             viralOpening: false,
+            // 2027-01-02：带词级时间戳的逐句稿（桌面端出片请求里本来就有），粗剪阶段用来剔除口水词。
+            // 没传就是 undefined，clipper 会跳过这一步，行为同旧版。
+            transcript: req.body.transcript
           });
           const clipResult = await this.clipper.clip(built.projectId);
           if (clipResult?.roughcutFailed) {
@@ -2137,7 +2140,8 @@ export class Orchestrator {
             viralOpening: req.body.viralOpening !== false,
             viralOpeningSeconds: req.body.viralOpeningSeconds,
             openingText: req.body.openingText,
-            forcedOpeningSegmentId: req.body.openingSegmentId
+            forcedOpeningSegmentId: req.body.openingSegmentId,
+            transcript: req.body.transcript
           });
           const clipResult = await this.clipper.clip(built.projectId);
           /*
@@ -2166,7 +2170,7 @@ export class Orchestrator {
           });
         }
 
-        const result = await this.clipper.createProject(liveVideoId);
+        const result = await this.clipper.createProject(liveVideoId, { transcript: req.body.transcript });
 
         // If no pending queries, auto-clip
         if (result.pendingQueries.length === 0) {
